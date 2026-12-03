@@ -1,0 +1,554 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 1a1377e1..03b6bab7 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4418,7 +4418,21 @@ impl State {
+         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
+             std::collections::VecDeque::new();
+         use crate::descriptor::host::Told;
++        // Whether host copies still hold what memory holds, asked ahead of
++        // the loop by threads of ours (`VICTORY_TEXTURE_LOOKS`; not for a
++        // bake, which asks for itself).
++        let looks = if !baking && !required && sync.is_none() {
++            crate::texture::looks::begin(
++                std::ptr::from_ref(heap) as usize,
++                due.iter().zip(&known).map(|(&(index, _), knew)| (index, knew.is_some())),
++            )
++        } else {
++            None
++        };
+         for pos in 0..due.len() {
++            if let Some(looks) = &looks {
++                looks.at(pos);
++            }
+             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
+                 claim_cache.pop_front().map(|(_, c)| c)
+             } else {
+@@ -4820,7 +4834,17 @@ impl State {
+                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+                 _ => 0,
+             };
+-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
++            // (A "same" found ahead comes with the fingerprint of the
++            // moment its memory was read, for the slot's next looks.)
++            let mut print_ahead = None;
++            let same = !tabled
++                && timed(2, || match looks.as_ref().and_then(|looks| looks.take(pos, resource, first)) {
++                    Some(looked) => {
++                        print_ahead = looked.print;
++                        looked.same
++                    }
++                    None => crate::texture::unchanged(resource, first),
++                });
+             if same {
+                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                 outcome(slot_outcome::SAME);
+@@ -4846,6 +4870,9 @@ impl State {
+                 }
+                 let again = partly.map(|mapped| (frame + 1, mapped));
+                 let memory = rest(2, || {
++                    if again.is_none() && heap_recheck() && print_ahead.is_some() {
++                        return print_ahead;
++                    }
+                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
+                     memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                 });
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 7df383f1..093e868b 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -5959,6 +5959,34 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+         .collect()
+ }
+ 
++/// The description words [`PLACED_TEXTURES`] knows a placed texture by:
++/// without words 1 and 13, the filler of its layout ([`texture_at`] says
++/// why), unless `VICTORY_PLACED_FILLER=1`.
++#[cfg(windows)]
++fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
++    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let mut key = *desc;
++    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
++        key[1] = 0;
++        key[13] = 0;
++    }
++    key
++}
++
++/// The resource [`texture_at`] gives for a texture placed at `address`
++/// with the description `desc`, if it has made one: nothing is made here
++/// (for the looks ahead of the texture pass, `crate::texture::looks`).
++#[cfg(windows)]
++pub(crate) fn texture_made_at(address: u64, desc: &[u32; 14]) -> Option<This> {
++    let key = placed_key(desc);
++    if placed_copied()
++        && let Some(written) = crate::texture::host_written_like(address, &key)
++    {
++        return Some(written);
++    }
++    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&(address, key)).map(|&r| r as This)
++}
++
+ /// The resource for a texture placed at `address` with the resource
+ /// description `desc` (as words), made on first use.
+ #[cfg(windows)]
+@@ -5968,17 +5996,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+     // its stack held, and two views of one texture that differed only in
+     // them each got a resource and a host copy of their own, on a card
+     // that fills at world entry. They are not part of what a texture is.
+-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before ([`placed_key`]).
+     // Only the diagnostics-only filler-twins tracking below reads `raw`;
+     // the functional cache key is `key` alone.
+     #[cfg(feature = "diagnostics")]
+     let raw = *desc;
+-    let mut key = *desc;
+-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+-        key[1] = 0;
+-        key[13] = 0;
+-    }
++    let key = placed_key(desc);
+     let desc = &key;
+     // A title texture at that address that the host copied into, laid out
+     // alike, is what the view reads: on the console the copy wrote this very
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index b56872bf..76b4880b 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -16,6 +16,7 @@
+ //! (every mip and array slice), depth and stencil planes are not.
+ 
+ pub(crate) mod ahead;
++pub(crate) mod looks;
+ 
+ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex};
+@@ -2816,33 +2817,54 @@ fn staged_from(resource: This) -> u32 {
+ /// byte, and a texture uploaded again costs a staging buffer, a detiling and
+ /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
+ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
++    unchanged_as(resource, first).0
++}
++
++/// What [`unchanged`] was asked against: a host copy (its serial) and
++/// what it held.
++pub(crate) type Asked = Option<(u64, (u32, Digest))>;
++
++/// [`unchanged`], and what it was asked against: for an answer found ahead
++/// of the pass that uses it ([`looks`]), which stands while
++/// [`still_holds`] says so.
++pub(crate) fn unchanged_as(resource: This, first: u32) -> (bool, Asked) {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
+-        return false;
++        return (false, None);
+     }
+     let Some(copy) = crate::resource::made_copy(resource) else {
+-        return false;
++        return (false, None);
+     };
+     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+-        return false;
++        return (false, None);
+     };
++    let asked = Some((copy.serial, (from, held)));
+     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+-        return false;
++        return (false, asked);
+     };
+     let Some(layout) = crate::resource::texture_layout(&desc) else {
+-        return false;
++        return (false, asked);
+     };
+     let layout = &layout.planes[0].layout;
+     if from > crate::resource::read_from(layout, first).max(copy.base) {
+-        return false;
++        return (false, asked);
+     }
+     let size = layout.bytes_from(from) as usize;
+-    with_read(size, |read| {
++    let same = with_read(size, |read| {
+         if crate::host::read_there(memory, read) == 0 {
+             return false;
+         }
+         digest(read) == held
+-    })
++    });
++    (same, asked)
++}
++
++/// Whether `resource`'s host copy, and what it holds, are still what an
++/// answer of [`unchanged_as`] was found against.
++pub(crate) fn still_holds(resource: This, asked: Asked) -> bool {
++    let now = crate::resource::made_copy(resource)
++        .and_then(|copy| (*copy.holds.lock().unwrap_or_else(|e| e.into_inner())).map(|held| (copy.serial, held)));
++    now == asked
+ }
+ 
+ /// Where the levels from `first` on of a title texture are: address and
+diff --git a/crates/victory-gpu/src/texture/looks.rs b/crates/victory-gpu/src/texture/looks.rs
+new file mode 100644
+index 00000000..2a759532
+--- /dev/null
++++ b/crates/victory-gpu/src/texture/looks.rs
+@@ -0,0 +1,359 @@
++//! The pass over textures picked by index has its looks found ahead of it
++//! (`VICTORY_TEXTURE_LOOKS=<threads>`, 1 to 8; off by default): whether a
++//! host copy still holds what title memory holds ([`super::unchanged`]),
++//! asked by threads of ours of the slots the pass is about to take while it
++//! works on the ones before them.
++//!
++//! The pass runs on the thread that records the list of the frame's first
++//! draw that picks textures by index, and it is nearly the last thing in that
++//! list: it ended 0.14 ms (median, 1.1 in another 2 s) before the list's
++//! close in timeline3 (2026-12-01, Series S native, 69 passes in 2.4 s), so
++//! the list's submission waits for all of it. Its runs of 10-20 ms (one in
++//! seven) were the list calls of every frame over 45 ms. Of its time,
++//! 434-632 ms of 1,152-1,687 ms every 5 seconds (38 %) was that one
++//! question, asked some 17,000 times (30 us each: all of a texture's memory
++//! read and hashed), of which 8,000-9,400 found the host copy the same
++//! (victory-nvidia-play-20261202-022043, Ryzen 7 5800X3D). The pass cannot
++//! leave its thread for one of ours (`crate::host::aside`): it records into
++//! the list, and the list is right behind it.
++//!
++//! An answer found here is taken only if it is of the texture and level the
++//! pass asks about, and of the host copy and what it held when the pass asks
++//! ([`super::still_holds`]); else the pass asks itself, as it does of every
++//! slot no thread of ours has taken yet. The memory is read a moment earlier
++//! than the pass would have read it (at most [`WINDOW`] slots' work): a "same"
++//! answer comes with the fingerprint of that moment, which the slot's later
++//! looks compare against, so a write between the two reads is found at the
++//! next look, as one after the pass's own read is.
++//!
++//! shortcut: only slots the queue knew nothing of (those it knew are looked
++//! at by their fingerprint), of a texture already made, not staged, and all
++//! of whose memory is mapped; the bakes' passes ask for themselves.
++
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
++use std::sync::{Arc, Condvar, Mutex, OnceLock};
++
++use crate::descriptor::View;
++use crate::object::This;
++
++/// Slots the threads go ahead of the pass at most.
++const WINDOW: usize = 64;
++
++/// A slot's place in a pass: no one has taken it; a thread of ours is
++/// looking; it has; the pass took it before any of them.
++const FREE: u8 = 0;
++const LOOKING: u8 = 1;
++const FOUND: u8 = 2;
++const TAKEN: u8 = 3;
++
++/// What a thread of ours found of a slot.
++#[derive(Clone, Copy)]
++pub(crate) struct Looked {
++    resource: usize,
++    first: u32,
++    asked: super::Asked,
++    /// [`super::unchanged`]'s answer.
++    pub(crate) same: bool,
++    /// Where the texture's levels from `first` on are, and their
++    /// fingerprint, read when `same` was found (for a "same" answer only).
++    pub(crate) print: Option<(u64, u64, u64)>,
++}
++
++/// One pass's slots, as the threads of ours share them.
++struct Job {
++    heap: usize,
++    /// Each slot's index, and whether the threads leave it to the pass.
++    slots: Vec<(u32, bool)>,
++    state: Vec<AtomicU8>,
++    found: Vec<OnceLock<Looked>>,
++    /// The next slot a thread of ours takes, and the one the pass is at.
++    next: AtomicUsize,
++    at: AtomicUsize,
++    over: AtomicBool,
++    /// Threads of ours waiting for the pass to go on.
++    waiting: AtomicUsize,
++    gate: Mutex<()>,
++    moved: Condvar,
++}
++
++/// Since the last line: slots looked at by threads of ours; answers the pass
++/// took as they were found, and after waiting for them; answers found for
++/// another texture, level or host copy than the pass asked about; slots the
++/// pass came to before any thread of ours; looks found of slots the pass
++/// never asked about (the rest of the looked at).
++static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++static LINE: AtomicU64 = AtomicU64::new(0);
++
++/// The threads of ours, by `VICTORY_TEXTURE_LOOKS`.
++fn threads() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("VICTORY_TEXTURE_LOOKS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(8)
++    })
++}
++
++fn pool() -> Option<&'static [std::sync::mpsc::Sender<Arc<Job>>]> {
++    static POOL: OnceLock<Vec<std::sync::mpsc::Sender<Arc<Job>>>> = OnceLock::new();
++    let pool = POOL.get_or_init(|| {
++        (0..threads())
++            .filter_map(|i| {
++                let (send, jobs) = std::sync::mpsc::channel::<Arc<Job>>();
++                std::thread::Builder::new()
++                    .name(format!("victory-looks-{i}"))
++                    .spawn(move || {
++                        crate::cores::keep_helper_on_fast_cores("victory-looks");
++                        // (The pass waits for what these find.)
++                        let mut priority = crate::cores::Priority::new();
++                        for job in jobs {
++                            priority.keep();
++                            let _looking = crate::timeline::span("beside: the texture pass's looks");
++                            work(&job);
++                        }
++                    })
++                    .ok()
++                    .map(|_| send)
++            })
++            .collect()
++    });
++    (!pool.is_empty()).then_some(pool.as_slice())
++}
++
++/// A pass's looks ahead, until it ends.
++pub(crate) struct Ahead(Arc<Job>);
++
++/// Looks ahead of a pass over `slots` (each slot's index, and whether the
++/// queue knew something of it) of the title heap at `heap`; none with
++/// `VICTORY_TEXTURE_LOOKS` unset or 0, or too few slots to be worth it.
++pub(crate) fn begin(heap: usize, slots: impl Iterator<Item = (u32, bool)>) -> Option<Ahead> {
++    let pool = pool()?;
++    let slots: Vec<(u32, bool)> = slots.collect();
++    if slots.iter().filter(|&&(_, knew)| !knew).count() < 4 {
++        return None;
++    }
++    line();
++    let n = slots.len();
++    let job = Arc::new(Job {
++        heap,
++        slots,
++        state: (0..n).map(|_| AtomicU8::new(FREE)).collect(),
++        found: (0..n).map(|_| OnceLock::new()).collect(),
++        next: AtomicUsize::new(0),
++        at: AtomicUsize::new(0),
++        over: AtomicBool::new(false),
++        waiting: AtomicUsize::new(0),
++        gate: Mutex::new(()),
++        moved: Condvar::new(),
++    });
++    for send in pool {
++        let _ = send.send(job.clone());
++    }
++    Some(Ahead(job))
++}
++
++impl Ahead {
++    /// The pass takes slot `pos` next.
++    pub(crate) fn at(&self, pos: usize) {
++        let job = &*self.0;
++        job.at.store(pos, Relaxed);
++        if job.waiting.load(Relaxed) > 0 {
++            let _gate = job.gate.lock().unwrap_or_else(|e| e.into_inner());
++            job.moved.notify_all();
++        }
++    }
++
++    /// What a thread of ours found of slot `pos`, if it is of `resource`
++    /// from level `first` and of its host copy as it is now; else (or if no
++    /// thread of ours took the slot) the pass asks itself. If one is looking
++    /// at it now, its answer is waited for.
++    pub(crate) fn take(&self, pos: usize, resource: This, first: u32) -> Option<Looked> {
++        let job = &*self.0;
++        let state = job.state.get(pos)?;
++        let mut waited = false;
++        loop {
++            match state.compare_exchange(FREE, TAKEN, Acquire, Acquire) {
++                Ok(_) => {
++                    COUNTS[4].fetch_add(1, Relaxed);
++                    return None;
++                }
++                Err(LOOKING) => {
++                    waited = true;
++                    for _ in 0..64 {
++                        std::hint::spin_loop();
++                    }
++                    std::thread::yield_now();
++                }
++                Err(_) => break,
++            }
++        }
++        let looked = *job.found[pos].get()?;
++        if looked.resource != resource as usize || looked.first != first || !super::still_holds(resource, looked.asked) {
++            COUNTS[3].fetch_add(1, Relaxed);
++            return None;
++        }
++        COUNTS[1 + usize::from(waited)].fetch_add(1, Relaxed);
++        Some(looked)
++    }
++}
++
++impl Drop for Ahead {
++    fn drop(&mut self) {
++        let job = &*self.0;
++        job.over.store(true, Relaxed);
++        let _gate = job.gate.lock().unwrap_or_else(|e| e.into_inner());
++        job.moved.notify_all();
++    }
++}
++
++/// A thread of ours on a pass's slots, until they are done or the pass is.
++fn work(job: &Job) {
++    while !job.over.load(Relaxed) {
++        let pos = job.next.fetch_add(1, Relaxed);
++        let Some(&(index, knew)) = job.slots.get(pos) else {
++            break;
++        };
++        // No further ahead of the pass than [`WINDOW`] slots.
++        while pos >= job.at.load(Relaxed) + WINDOW && !job.over.load(Relaxed) {
++            let gate = job.gate.lock().unwrap_or_else(|e| e.into_inner());
++            job.waiting.fetch_add(1, Relaxed);
++            if pos >= job.at.load(Relaxed) + WINDOW && !job.over.load(Relaxed) {
++                let _ = job.moved.wait_timeout(gate, std::time::Duration::from_millis(2));
++            }
++            job.waiting.fetch_sub(1, Relaxed);
++        }
++        if knew || job.over.load(Relaxed) || pos < job.at.load(Relaxed) {
++            continue;
++        }
++        if job.state[pos].compare_exchange(FREE, LOOKING, Acquire, Relaxed).is_err() {
++            continue;
++        }
++        // (However the look ends, the pass that may wait for it goes on.)
++        let heap = job.heap;
++        if let Ok(Some(looked)) = std::panic::catch_unwind(move || look(heap, index)) {
++            let _ = job.found[pos].set(looked);
++        }
++        COUNTS[0].fetch_add(1, Relaxed);
++        job.state[pos].store(FOUND, Release);
++    }
++}
++
++/// [`super::unchanged`] of the texture slot `index` of the title heap at
++/// `heap` shows, as the pass would ask it; none for a slot it would not ask
++/// about, or one this cannot tell without making something.
++fn look(heap: usize, index: u32) -> Option<Looked> {
++    let handle = crate::descriptor::with_heap(heap, |heap| heap.handle(index)).flatten()?;
++    let (resource, first) = match crate::descriptor::view(handle)? {
++        View::Placed(false, desc, view) if desc[0] != 1 => {
++            let address = u64::from(view[10]) | u64::from(view[11]) << 32;
++            let first = crate::resource::first_mip(&view);
++            let len = crate::resource::placed_bytes_from(&desc, first).unwrap_or(1);
++            // (Memory not all there: the pass finds what to do of it.)
++            if super::mapped_bytes(address as *const u8, len as usize) < len {
++                return None;
++            }
++            (crate::resource::texture_made_at(address, &desc)?, first)
++        }
++        View::Shader(object, _) => (object as This, 0),
++        _ => return None,
++    };
++    // A texture with a staging buffer is read through tables: not asked.
++    if super::is_staged(resource) {
++        return None;
++    }
++    let (same, asked) = super::unchanged_as(resource, first);
++    let print = if same {
++        super::title_span(resource, first).map(|(at, len)| (at, len, super::fingerprint(at, len)))
++    } else {
++        None
++    };
++    Some(Looked { resource: resource as usize, first, asked, same, print })
++}
++
++/// Every 5 seconds, a line of what the looks ahead came to.
++fn line() {
++    let now = crate::host::now_ms();
++    let last = LINE.load(Relaxed);
++    if now.saturating_sub(last) < 5000 || LINE.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let [looked, found, waited, stale, itself] = COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
++    if last == 0 {
++        return;
++    }
++    tracing::info!(
++        threads = threads(),
++        "the texture pass's looks ahead (VICTORY_TEXTURE_LOOKS) in the last 5 seconds: {looked} slots looked at by \
++         threads of ours; the pass took {found} answers as they were found and {waited} after waiting for them, \
++         found {stale} of another texture or host copy, and asked {itself} itself; {} looks were of slots the pass \
++         did not ask about",
++        looked.saturating_sub(found + waited + stale)
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn job(n: usize) -> Job {
++        Job {
++            heap: 0,
++            slots: (0..n as u32).map(|i| (i, false)).collect(),
++            state: (0..n).map(|_| AtomicU8::new(FREE)).collect(),
++            found: (0..n).map(|_| OnceLock::new()).collect(),
++            next: AtomicUsize::new(0),
++            at: AtomicUsize::new(0),
++            over: AtomicBool::new(false),
++            waiting: AtomicUsize::new(0),
++            gate: Mutex::new(()),
++            moved: Condvar::new(),
++        }
++    }
++
++    #[test]
++    fn a_slot_the_pass_took_first_is_left_to_it_and_a_found_one_is_checked() {
++        let ahead = Ahead(Arc::new(job(3)));
++        // Nobody had taken it: the pass asks itself, and no thread takes it after.
++        assert!(ahead.take(0, std::ptr::null(), 0).is_none());
++        assert_eq!(ahead.0.state[0].load(Relaxed), TAKEN);
++        // Found for another texture: not taken.
++        let other = Looked { resource: 0x40, first: 0, asked: None, same: true, print: None };
++        let _ = ahead.0.found[1].set(other);
++        ahead.0.state[1].store(FOUND, Release);
++        assert!(ahead.take(1, std::ptr::null(), 0).is_none());
++        // Of the very texture, level and (no) host copy: taken. (No texture
++        // at all, which has no host copy now either: nothing is read of it.)
++        let looked = Looked { resource: 0, first: 2, asked: None, same: true, print: Some((1, 2, 3)) };
++        let _ = ahead.0.found[2].set(looked);
++        ahead.0.state[2].store(FOUND, Release);
++        assert!(ahead.take(2, std::ptr::null(), 1).is_none(), "another level");
++        let taken = ahead.take(2, std::ptr::null(), 2).expect("its answer");
++        assert!(taken.same && taken.print == Some((1, 2, 3)));
++        // A host copy the answer was not found against: not taken.
++        let held = Looked { asked: Some((7, (0, super::super::digest(&[1])))), ..looked };
++        let ahead = Ahead(Arc::new(job(1)));
++        let _ = ahead.0.found[0].set(held);
++        ahead.0.state[0].store(FOUND, Release);
++        assert!(ahead.take(0, std::ptr::null(), 2).is_none());
++    }
++
++    #[test]
++    fn threads_stay_within_the_window_and_leave_when_the_pass_ends() {
++        let job = Arc::new(job(4 * WINDOW));
++        let worker = {
++            let job = job.clone();
++            std::thread::spawn(move || work(&job))
++        };
++        // Only slots within the window ahead of the pass are taken.
++        let started = std::time::Instant::now();
++        while job.next.load(Relaxed) <= WINDOW && started.elapsed() < std::time::Duration::from_secs(5) {
++            std::thread::yield_now();
++        }
++        std::thread::sleep(std::time::Duration::from_millis(20));
++        assert!(job.state[..WINDOW].iter().all(|s| s.load(Relaxed) == FOUND));
++        assert!(job.state[WINDOW + 1..].iter().all(|s| s.load(Relaxed) == FREE));
++        let ahead = Ahead(job.clone());
++        ahead.at(WINDOW);
++        drop(ahead);
++        worker.join().unwrap();
++        assert!(job.over.load(Relaxed));
++    }
++}

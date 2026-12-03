@@ -1,0 +1,579 @@
+From e2fd0a5bd4aa99198a38a7444953946df5e3010c Mon Sep 17 00:00:00 2001
+From: ScikuVRC <ScikuVRC@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:15:17 -0400
+Subject: [PATCH 1/2] Refreshes: a submission guards the view memory it
+ refreshes in one go (VICTORY_GUARD_BATCH, on)
+
+Port of FoxHound 8ecf5ab5 (readmet3xt-lab/foxhound, GPL-3.0; there "ported from our work on
+trustno1-coder/VIctory-NVIDIA (a6567e07 there)") onto v2026.11.30.03. guard() is split into
+guard() and guard_locked(), which takes the guards' lock from its caller and hands it back;
+this tree's BESIDE-only fast path and lazy soft views are kept. guard_ahead() takes only the
+ranges writes() would guard (not_write_watched, known to the guards, not owned, not asked
+ahead) and notes and publishes them as writes() does. The many-askers stress test runs with
+batches before half the askings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/host.rs   |  19 +++++
+ crates/victory-gpu/src/shadow.rs |   6 ++
+ crates/victory-gpu/src/watch.rs  | 139 +++++++++++++++++++++++++++++--
+ 3 files changed, 158 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 25514d2c..3e09542a 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10330,6 +10330,9 @@ impl Host {
+                 }
+                 None => crate::watch::ask_once(&batch.ranges),
+             }
++            // The view memory its lists refresh, guarded in one go
++            // (`crate::watch::guard_ahead`): the refreshes then find it published.
++            crate::watch::guard_ahead(&guarded_refreshes(runs));
+             split.part(0);
+             next("submit: title bytes under flights' writes");
+             // Behind flights: the title wrote memory that a flight's shaders
+@@ -13204,6 +13207,22 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
+ /// asked for more where it was made before.
+ static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+ 
++/// The ranges `(start, end)` the steps of `runs` refresh of copies of view memory, which they guard
++/// ([`crate::shadow::Shadow::guarded_copy`]): what [`crate::watch::guard_ahead`] guards in one go.
++fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
++    let mut out = Vec::new();
++    for list in runs {
++        for step in &list.deferred().copies {
++            if let Step::Refresh(shadow, at, len) = step
++                && shadow.guarded_copy()
++            {
++                out.push((*at, *at + *len));
++            }
++        }
++    }
++    out
++}
++
+ pub(crate) fn submission_timing() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMISSION_TIMING").is_some_and(|v| v == "1"))
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 139ed3de..35c447db 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -5854,6 +5854,12 @@ impl Shadow {
+         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+     }
+ 
++    /// Whether its memory is view memory it guards (`crate::watch::guard_ahead`
++    /// takes such ranges in one go).
++    pub(crate) fn guarded_copy(&self) -> bool {
++        self.watched.load(Ordering::Relaxed) == GUARDED
++    }
++
+     /// Whether a submission asks the kernel about the copy's ranges ahead:
+     /// not of memory that is not watched, nor of view memory, which the
+     /// kernel would refuse (and with it the ranges asked about together).
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index f487e0f2..27d1baea 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -3270,17 +3270,31 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+         return None;
+     }
+     install();
++    let g = guards_timed();
++    let (g, written) = guard_locked(g, first, last);
++    drop(g);
++    Some(written)
++}
++
++/// [`guard`] of the blocks `[first, last)`, known to be view memory, with the guards' lock `g`
++/// held on entry; the lock (taken anew where it was let go) is handed back with the blocks
++/// written. Its callers hold the range ([`Asking`], [`Askings`]). (From FoxHound 8ecf5ab5,
++/// fitted to this tree's `guard`: its BESIDE-only fast path and lazy soft views kept.)
++fn guard_locked(
++    mut g: std::sync::MutexGuard<'static, Guards>,
++    first: usize,
++    last: usize,
++) -> (std::sync::MutexGuard<'static, Guards>, Vec<usize>) {
+     // The holes that an ordinary commit may have filled, with no word of the
+     // runtime's. Windows is asked with the lock not held (the range is, no
+     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
+     // takes the block out of the set, and it is looked at as any other.
+-    let mut g = guards_timed();
+     if clean_or_held(&g, first, last) && !unsettled(first, last) {
+         if !BESIDE.any(first, last) {
+             // Nothing written, mapped or new since the range was last taken.
+             #[cfg(feature = "diagnostics")]
+             tally(3, 1);
+-            return Some(Vec::new());
++            return (g, Vec::new());
+         }
+         // Every block in the range is already guarded+clean or a known
+         // placeholder hole; only blocks written beside the guards (e.g.
+@@ -3297,13 +3311,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+                 written.push(block);
+             }
+         }
+-        drop(g);
+         #[cfg(feature = "diagnostics")]
+         {
+             tally(3, 1);
+             crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
+         }
+-        return Some(written);
++        return (g, written);
+     }
+     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+     let mut came: Vec<(usize, bool)> = Vec::new();
+@@ -3399,10 +3412,95 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+         let soft = get_soft(&mut soft_cache, first, last);
+         protect(&mut g, from, to, soft);
+     }
+-    drop(g);
+     #[cfg(feature = "diagnostics")]
+     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
+-    Some(written)
++    (g, written)
++}
++
++/// Whether a submission guards the view memory its lists refresh in one go, on its thread, after
++/// its one asking ([`guard_ahead`]; `VICTORY_GUARD_BATCH=0`: each refresh guards its own range,
++/// as before).
++fn guard_batch() -> bool {
++    crate::toggled!("VICTORY_GUARD_BATCH")
++}
++
++/// For the ranges `(start, end)` a submission refreshes of copies of view memory: what [`writes`]
++/// would guard range by range ([`guard`]) is guarded here, all of it on this thread with the
++/// guards' lock taken once, its written pages noted in the journal and its clean blocks published
++/// ([`publish_range`]), as each [`writes`] of it would do. The refreshes then find those ranges
++/// published ([`published`]) and read the journal without a lock; a block written after this (a
++/// fault, our own write, a remap) is not published, and its range is guarded by its own
++/// [`writes`] as before.
++///
++/// Only ranges [`writes`] would guard are taken: view memory the write watch refuses
++/// ([`not_write_watched`]) whose first block the guards know (as [`guard`]'s `known`), not ours
++/// ([`owned`]), not asked ahead already. Each is guarded as [`guard`] guards it, with all of them
++/// held ([`Askings`]) until their pages are noted and published, as [`writes`] holds its range.
++///
++/// Why (FoxHound 8ecf5ab5, "ported from our work on VIctory-NVIDIA (a6567e07 there)"): the
++/// world's refreshes guarded some 156 view ranges a frame on the submitting thread and the threads
++/// beside it, each in rounds of the guards' lock and one more to publish, mostly waiting for each
++/// other: 20 ms of guarding and 5 of publishing a frame, all threads summed (RTX 4070, Ryzen 5
++/// 5600X, Series S, 2026-11-30). Batched: 156 to 60 guards a frame (20 to 7 ms), publishing 5 to
++/// 1 ms, the guards' lock waits on the submitting thread 6.2 % to 2.6 % of its time.
++pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
++    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !guard_batch() || !light() || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
++        return;
++    }
++    let mut pieces: Vec<(usize, usize)> = ranges
++        .iter()
++        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
++        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
++        .filter(|&(first, last)| !owned(first, last) && not_write_watched(first, last))
++        .collect();
++    {
++        // What the kernel answered stands in the journal.
++        let j = journal();
++        pieces.retain(|&(first, last)| !ahead_contains(&j.ahead, first, last));
++    }
++    if pieces.len() < 2 {
++        return;
++    }
++    // As [`writes`]: a lazy view is none to Windows yet.
++    if soft().is_none() {
++        for &(first, last) in &pieces {
++            materialize(first * PAGE, (last - first) * PAGE);
++        }
++    }
++    // As [`guard`]: blocks written through our view by the heap hooks are told first.
++    crate::heap_hooks::tell_watch();
++    install();
++    {
++        // View memory by the guards' own notes, as [`guard`] knows it; the rest is left to `writes`.
++        let g = guards_timed();
++        pieces.retain(|&(first, _)| PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first));
++    }
++    if pieces.len() < 2 {
++        return;
++    }
++    let blocks = merged(pieces);
++    let _held = Askings::hold_or_all(blocks.clone());
++    let mut written = Vec::new();
++    let mut g = guards_timed();
++    for &(first, last) in &blocks {
++        let (back, w) = guard_locked(g, first, last);
++        g = back;
++        written.extend(w);
++    }
++    drop(g);
++    if !written.is_empty() {
++        let mut j = journal_mut();
++        let now = next_asking();
++        for &page in &written {
++            j.note(page, WHOLE, now);
++        }
++    }
++    // Noted: what the guards made clean (or know to be placeholder holes) is known by its bits
++    // from now on, as [`writes`] publishes after noting. (The ranges are still held.)
++    for &(first, last) in &blocks {
++        publish_range(first, last);
++    }
+ }
+ 
+ /// Whether `[start, end)` is view memory. The title's views lie in
+@@ -6763,6 +6861,18 @@ mod many_askers_tests {
+         writes_to_views_are_not_lost::<1>(0, 0);
+     }
+ 
++    /// The same with batched guards ([`super::guard_ahead`]) before half the askings: one view and
++    /// three, resting and not, with faults that take no lock. (A batch that guards without noting
++    /// its written pages in the journal fails this within a few rounds.)
++    #[test]
++    fn no_write_to_views_is_lost_with_batched_guards() {
++        let _one = crate::watch::one_view_test();
++        writes_to_views_are_not_lost_with::<1>(0, 0, true);
++        writes_to_views_are_not_lost_with::<3>(0, 0, true);
++        writes_to_views_are_not_lost_with::<1>(50, 0, true);
++        writes_to_views_are_not_lost_with::<3>(0, u32::MAX, true);
++    }
++
+     /// The same with blocks that rest after a write ([`super::rest`]).
+     #[test]
+     fn no_write_to_resting_views_is_lost_between_askers() {
+@@ -6800,6 +6910,12 @@ mod many_askers_tests {
+     /// `unlocked`: a bit for each writing thread whose faults take no lock;
+     /// the one that maps a view and writes it has the top bit.
+     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
++        writes_to_views_are_not_lost_with::<VIEWS>(rest, unlocked, false);
++    }
++
++    /// [`writes_to_views_are_not_lost`]; with `batched`, half the askings after a write are
++    /// preceded by a batch of guards ([`super::guard_ahead`]) of the range asked about and another.
++    fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, unlocked: u32, batched: bool) {
+         let rest = std::time::Duration::from_micros(rest);
+         const PAGES: usize = 12;
+         const THREADS: usize = 8;
+@@ -6926,6 +7042,17 @@ mod many_askers_tests {
+                             }
+                             continue;
+                         }
++                        if batched && next(2) == 0 {
++                            // As a submission's one asking would: the range asked about, and
++                            // another (of another view, or other pages of this one).
++                            let other = if VIEWS > 1 {
++                                (all[(asked + 1) % VIEWS] + from * PAGE, all[(asked + 1) % VIEWS] + to * PAGE)
++                            } else {
++                                let o = (page + PAGES / 2) % PAGES;
++                                (at + o * PAGE, at + (o + 1) * PAGE)
++                            };
++                            super::guard_ahead(&[(at + from * PAGE, at + to * PAGE), other]);
++                        }
+                         let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
+                         let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
+                         assert!(
+-- 
+2.56.1.windows.1
+
+
+From d323287d05b5d684559b8a20946cf1448ea38d9d Mon Sep 17 00:00:00 2001
+From: ScikuVRC <ScikuVRC@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:49:58 -0400
+Subject: [PATCH 2/2] Shaders: on an NVIDIA host, the console's float forms the
+ card gives to the bit (VICTORY_HOST_FLOAT, on)
+
+Ported from FoxHound 9b11fac5 (readmet3xt-lab/foxhound, GPL-3.0) onto
+v2026.11.30.03. On an NVIDIA adapter (vendor 0x10de) the translator writes
+the host's max/min, legacy multiply and med3 forms where
+valu_tests::host_forms_give_what_the_spelled_out_ones_give shows they give
+the console's result, and the legacy product asks its factors whether one is
+0 (rdna::ZERO_SIGN). VICTORY_HOST_FLOAT=0 restores the spelled-out forms.
+host_settings carries it, so the shader cache is rebuilt.
+
+Checks: host_forms_give_what_the_spelled_out_ones_give passes on an
+RTX-class card. split_lds_wave32_read_after_read_barrier_coalescing_and_parity
+fails here and on the unmodified tag alike; the three clippy errors
+(lower.rs loop_caps, shadow.rs, host.rs) are the tag's own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ apps/victory/src/replay.rs                   |  7 +-
+ crates/victory-gpu/src/host.rs               |  3 +
+ crates/victory-gpu/src/indirect.rs           |  2 +-
+ crates/victory-shader/src/emit/lower.rs      | 39 ++++++++--
+ crates/victory-shader/src/emit/mod.rs        | 37 +++++++++-
+ crates/victory-shader/src/emit/valu_tests.rs | 75 ++++++++++++++++++++
+ 6 files changed, 152 insertions(+), 11 deletions(-)
+
+diff --git a/apps/victory/src/replay.rs b/apps/victory/src/replay.rs
+index 4741462a..7661d485 100644
+--- a/apps/victory/src/replay.rs
++++ b/apps/victory/src/replay.rs
+@@ -465,10 +465,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
+         }
+     }
+     println!("{} containers not found", missing.len());
+-    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's.)
++    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's,
++    // then NVIDIA's unless `VICTORY_HOST_NVIDIA=0`.)
+     let wave = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+     victory_shader::emit::set_host_max_wave(wave);
+-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_none_or(|v| v != "0"));
++    let rdna = std::env::var_os("VICTORY_HOST_RDNA").is_none_or(|v| v != "0");
++    victory_shader::emit::set_host_rdna(rdna);
++    victory_shader::emit::set_host_nvidia(!rdna && std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v != "0"));
+     victory_shader::emit::set_view_heap_limit(view_limit);
+     victory_shader::emit::set_raw_views(raw_views);
+     let all: Vec<_> = wanted.iter().collect();
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3e09542a..9d9387c1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1780,6 +1780,9 @@ fn create() -> anyhow::Result<Host> {
+             let amd = crate::indirect::amd(&device);
+             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
+             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
++            // NVIDIA: the console's float forms the card gives to the bit
++            // (`victory_shader::emit::host_float`).
++            victory_shader::emit::set_host_nvidia(crate::indirect::vendor(&device) == Some(0x10de));
+         }
+         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
+         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index f2bca8f3..5801c213 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -292,7 +292,7 @@ fn widest(wide_card: bool) -> u32 {
+ }
+ 
+ /// The vendor of `device`'s card (PCI id), if the system tells.
+-fn vendor(device: &ID3D12Device) -> Option<u32> {
++pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
+     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+     // SAFETY: plain queries.
+     unsafe {
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 1fac88c7..47002332 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1016,6 +1016,14 @@ pub fn set_host_rdna(on: bool) {
+     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Tells the translator that the host's shaders run on NVIDIA hardware
++/// ([`super::host_float`]: its forms were checked on such a card only).
++pub fn set_host_nvidia(on: bool) {
++    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// A test's choice for [`host_rdna`], for its thread only.
+@@ -1028,7 +1036,13 @@ pub(super) fn host_rdna() -> u32 {
+     if let Some(bits) = TEST_RDNA.get() {
+         return bits;
+     }
+-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
++    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
++        super::rdna_float()
++    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
++        super::host_float()
++    } else {
++        0
++    }
+ }
+ 
+ /// The refusal of a first half of an interpolation whose result is read
+@@ -4536,20 +4550,31 @@ impl<'a> Lower<'a> {
+     /// `0 × anything = 0`, as in D3D9.
+     fn legacy_mul(&mut self, a: V, b: V) -> V {
+         let c = self.cur;
+-        if host_rdna() & super::rdna::LEGACY != 0 {
+-            let m = self.s.m.bin(c, Bin::Mul, a, b);
++        let bits = host_rdna();
++        if bits & super::rdna::LEGACY != 0 {
+             let zero = self.s.m.f32(0);
+             // A product is not 0 only where one factor is 0 and the other an
+             // infinity or no number: never of a value with itself, nor of two
+             // finite ones, and only where the finite one of two is 0.
+             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+-                return m;
++            if a == b {
++                // Never -0.
++                return self.s.m.bin(c, Bin::Mul, a, b);
+             }
++            // With the hardware's zero kept, +0 exactly where a factor is 0:
++            // asked of the factors, not of the product (a product of two
++            // numbers that are not 0 may round to -0, and stays -0).
++            let exact = bits & super::rdna::ZERO_SIGN != 0;
++            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
++                return self.s.m.bin(c, Bin::Mul, a, b);
++            }
++            let m = self.s.m.bin(c, Bin::Mul, a, b);
+             let asked = match (fa, fb) {
+-                (true, _) => a,
+-                (_, true) => b,
++                _ if exact && not_zero(self, a) => b,
++                _ if exact && not_zero(self, b) => a,
++                (true, _) if !exact => a,
++                (_, true) if !exact => b,
+                 _ => {
+                     let (a, b) = (self.unary(6, a), self.unary(6, b));
+                     self.binary(36, a, b)
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 3b7e312d..392e80cf 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -140,7 +140,10 @@ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use bitcode::census;
+ pub use sampler::StaticSampler;
+-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
++pub use lower::{
++    host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
++    with_pixel_mask, with_program,
++};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+@@ -516,6 +519,34 @@ pub fn rdna_float() -> u32 {
+     })
+ }
+ 
++/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
++/// same, each kept only where it gives the console's result to the bit on the card
++/// (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the legacy product then asks
++/// its factors whether one is 0 even where they are bounded ([`rdna::ZERO_SIGN`]), so its zeros
++/// are the hardware's. Never [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set
++/// of those bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
++///
++/// From FoxHound 9b11fac5 (readmet3xt-lab/foxhound, GPL-3.0). Measured there on an RTX 4070 SUPER
++/// (a night city drive, replayed with the CPU's writes as recorded): in two of four replays the
++/// title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four bits,
++/// `CS_GatherRaymarchedLocalLightsClassified30` 5.0 -> 1.2 ms and the tiled lighting
++/// `TL_PS_NoDir` 4.1 -> 0.2 ms; in the other two the old forms ran fast too. The outputs differ
++/// between translations no more than between two runs of one.
++///
++/// Part of the translation: the shader cache keys on it ([`host_settings`]).
++pub fn host_float() -> u32 {
++    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *BITS.get_or_init(|| {
++        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
++        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
++    })
++}
++
++/// What [`host_float`] may hold.
++pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
++/// [`host_float`] when unset.
++pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
++
+ /// The bits of [`rdna_float`].
+ pub mod rdna {
+     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
+@@ -531,6 +562,10 @@ pub mod rdna {
+     /// `v_fract_f32`: the host's Frc as it is.
+     pub const FRACT: u32 = 8;
+     pub const ALL: u32 = 15;
++    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
++    /// the product as it rounds elsewhere: no plain product of bounded
++    /// factors (only [`super::host_float`]).
++    pub const ZERO_SIGN: u32 = 16;
+ }
+ 
+ /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 37ec86ea..7968c234 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -2390,6 +2390,81 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
+     }
+ }
+ 
++/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
++/// gives, to the bit, what the ones spelled out for every host give (NaNs:
++/// any NaN). A form that does not is named, with the bit to leave out.
++#[test]
++fn host_forms_give_what_the_spelled_out_ones_give() {
++    if rdna_card() {
++        eprintln!("an RDNA card; skipped");
++        return;
++    }
++    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
++    const ONE: u16 = 242;
++    const MINUS_ONE: u16 = 243;
++    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
++    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
++    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
++    let legacy = LEGACY | ZERO_SIGN;
++    let bodies: [(&str, Vec<u32>, u32); 13] = [
++        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
++        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
++        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
++        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
++        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
++        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
++        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
++        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
++        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
++        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
++        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
++        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
++        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
++    ];
++    // With products that round to -0 or +0 from factors that are not 0, and
++    // a value below the normal range.
++    let numbers = [
++        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
++        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
++    ];
++    let mut cases = Vec::new();
++    for (i, x) in numbers.iter().enumerate() {
++        for (j, y) in numbers.iter().enumerate() {
++            let z = numbers[(3 * i + j) % numbers.len()];
++            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
++        }
++    }
++    let mut wrong = Vec::new();
++    for (name, body, bits) in bodies {
++        let mut got: Vec<Vec<u32>> = Vec::new();
++        let mut written = Vec::new();
++        for bits in [0, bits] {
++            lower::TEST_RDNA.set(Some(bits));
++            let shader = build_valu_cs(&body);
++            lower::TEST_RDNA.set(None);
++            written.push(shader.dxil.clone());
++            let mut all = Vec::new();
++            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
++            got.push(all);
++        }
++        if got[0].is_empty() {
++            eprintln!("no hardware device; skipped");
++            return;
++        }
++        // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
++        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
++            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
++            if !(was == is || x.is_nan() && y.is_nan()) {
++                wrong.push(format!(
++                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
++                    case.map(f32::from_bits)
++                ));
++            }
++        }
++    }
++    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
++}
++
+ /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
+ const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+     [
+-- 
+2.56.1.windows.1
+

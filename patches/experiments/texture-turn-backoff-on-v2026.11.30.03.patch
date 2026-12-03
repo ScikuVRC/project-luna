@@ -1,0 +1,166 @@
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index b56872bf..dc493e0b 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -188,6 +188,10 @@ struct Last {
+     /// first checks, and after the hash found a change the guard had not
+     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+     hot_until: u64,
++    /// Hashes in a row, of checks where the guard saw no write, that found
++    /// the texture as it was ([`turn_every`]); 0 again when one finds it
++    /// changed.
++    quiet: u8,
+     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+     /// of that asking and what it found, how many askings in a row found it
+@@ -259,6 +263,51 @@ static PLANES: [std::sync::atomic::AtomicU64; 3] =
+ /// and after the hash found a change the guard did not see.
+ const HOT_FRAMES: u64 = 64;
+ 
++/// Whether a guarded texture whose hash keeps finding it as it was, at the
++/// checks where the guard saw no write, is hashed at its turn less and less
++/// often (`VICTORY_TEXTURE_TURN_BACKOFF=1`; off by default: every eighth
++/// frame, as before). [`turn_every`] says how often.
++///
++/// Those hashes are there for writes the guard cannot see, through another
++/// view of the texture's pages. In play they found none: 28 to 32 MB hashed
++/// a frame, and "0.0 changes the guard did not see" in every line of the
++/// diagnostics run (Series S profile, native, 2026-12-01); the texture
++/// refreshes took 4.4 ms of a frame over 45 ms against 1.0 of the others.
++/// KytyPS5 (a PS5 translation layer running big titles) keeps no such
++/// periodic hash at all: a texture is uploaded again when a write faults
++/// on its pages. One that the hash does catch changing is hashed every
++/// eighth frame again, and at every check for a while ([`hot_textures`]).
++fn turn_backoff() -> bool {
++    crate::asked_for!("VICTORY_TEXTURE_TURN_BACKOFF")
++}
++
++/// Quiet hashes in a row ([`Last::quiet`]) before a texture's turn comes
++/// half as often.
++const QUIET_STEP: u8 = 4;
++
++/// Every how many frames a guarded texture is hashed at its turn: every 8th,
++/// and with `backoff` ([`turn_backoff`]) every 16th, 32nd, then 64th as its
++/// hashes keep finding it as it was ([`QUIET_STEP`] each). The longer
++/// periods are multiples of the shorter, so a texture's turns stay on the
++/// frames of its phase ([`turn_phase`]).
++fn turn_every(quiet: u8, backoff: bool) -> u64 {
++    const HASH_EVERY: u64 = 8;
++    if !backoff {
++        return HASH_EVERY;
++    }
++    HASH_EVERY << (quiet / QUIET_STEP).min(3)
++}
++
++/// What a hash at a check found, for [`Last::quiet`]: as it was (`same`) or
++/// changed, at a check where the guard saw no write (`blind`). Checks after
++/// a write the guard saw say nothing about writes it cannot see.
++fn note_hash(last: &mut Last, blind: bool, same: bool) {
++    if !blind {
++        return;
++    }
++    last.quiet = if same { last.quiet.saturating_add(1) } else { 0 };
++}
++
+ /// Every how many frames a partly mapped texture is read while the guards
+ /// see no write to it (reading around unmapped pages is slow).
+ const PARTIAL_EVERY: u64 = 30;
+@@ -2132,6 +2181,50 @@ mod movie_plane_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod turn_backoff_tests {
++    use super::{Last, QUIET_STEP, note_hash, turn_every};
++
++    /// Off, every eighth frame whatever the hashes found. On, every 8th,
++    /// 16th, 32nd, then 64th frame, a step each `QUIET_STEP` quiet hashes,
++    /// and no further.
++    #[test]
++    fn turns_come_less_often_as_the_hashes_stay_quiet() {
++        assert_eq!(turn_every(200, false), 8);
++        assert_eq!(turn_every(0, true), 8);
++        assert_eq!(turn_every(QUIET_STEP - 1, true), 8);
++        assert_eq!(turn_every(QUIET_STEP, true), 16);
++        assert_eq!(turn_every(2 * QUIET_STEP, true), 32);
++        assert_eq!(turn_every(3 * QUIET_STEP, true), 64);
++        assert_eq!(turn_every(u8::MAX, true), 64);
++        // A longer period's turns are some of the shorter one's: a texture
++        // keeps its phase.
++        for every in [16u64, 32, 64] {
++            assert!((0..512u64).filter(|f| f % every == 0).all(|f| f % 8 == 0));
++        }
++    }
++
++    /// Quiet hashes count only where the guard saw no write; one that finds
++    /// the texture changed there starts the count again.
++    #[test]
++    fn a_change_the_guard_missed_starts_the_count_again() {
++        let mut last = Last::default();
++        for _ in 0..10 {
++            note_hash(&mut last, true, true);
++        }
++        assert_eq!(last.quiet, 10);
++        note_hash(&mut last, false, true);
++        note_hash(&mut last, false, false);
++        assert_eq!(last.quiet, 10, "checks after a seen write say nothing of blind ones");
++        note_hash(&mut last, true, false);
++        assert_eq!(last.quiet, 0);
++        for _ in 0..300 {
++            note_hash(&mut last, true, true);
++        }
++        assert_eq!(last.quiet, u8::MAX, "saturates");
++    }
++}
++
+ impl Staging {
+     /// Levels on demand: what says, beside the mapping, which levels of
+     /// the texture are the title's now. First the lowest level a live view
+@@ -2343,13 +2436,12 @@ impl Staging {
+             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
+         {
+-            const HASH_EVERY: u64 = 8;
+             let unwritten = last.asked != 0 && !changed;
+             last.asked = now;
+             let frame = crate::frame::current();
+             let turn = frame
+                 .wrapping_add(turn_phase(start))
+-                .is_multiple_of(HASH_EVERY);
++                .is_multiple_of(turn_every(last.quiet, turn_backoff()));
+             // A texture starts hot: one written that way from its first
+             // frames on changes before the hash has ever caught it.
+             if last.hot_until == 0 {
+@@ -2364,6 +2456,7 @@ impl Staging {
+         }
+         // A change the guard did not see: hashed at every check for a while.
+         let found_blind = |last: &mut Last| {
++            note_hash(last, blind, false);
+             if blind && hot_textures() {
+                 last.hot_until = crate::frame::current() + HOT_FRAMES;
+                 #[cfg(feature = "diagnostics")]
+@@ -2394,6 +2487,8 @@ impl Staging {
+                     last.hash = Some(hash);
+                     found_blind(last);
+                     self.detile(bytes);
++                } else {
++                    note_hash(last, blind, true);
+                 }
+                 true
+             }) {
+@@ -2475,6 +2570,7 @@ impl Staging {
+                 #[cfg(feature = "diagnostics")]
+                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                 if last.hash == Some(hash) {
++                    note_hash(last, blind, true);
+                     return size;
+                 }
+                 last.hash = Some(hash);
+@@ -2492,6 +2588,7 @@ impl Staging {
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+         if last.hash == Some(hash) {
++            note_hash(last, blind, true);
+             return size;
+         }
+         last.hash = Some(hash);

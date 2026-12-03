@@ -1,0 +1,186 @@
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 215be62..dfed351 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2770,6 +2770,79 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+     runs
+ }
+ 
++/// [`word_runs`], and `held` takes `title`'s bytes where they differ: `held`
++/// is `title` afterwards. With AVX2 in one pass: a 32-byte block in which a
++/// word differs is stored whole (its other words are equal), so no second
++/// pass copies the runs one by one (RAZDA4A XEN's fused `Shadow::take`).
++fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
++    #[cfg(target_arch = "x86_64")]
++    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
++        // SAFETY: the processor has AVX2, and the lengths are the same.
++        return unsafe { word_runs_put_avx2(title, held) };
++    }
++    let runs = dword_runs(at, title, held, 0);
++    for &(r, m) in &runs {
++        held[r..r + m].copy_from_slice(&title[r..r + m]);
++    }
++    runs
++}
++
++/// # Safety
++/// AVX2, and two slices of one length, whole words.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
++    use std::arch::x86_64::*;
++    let mut runs: Vec<(usize, usize)> = Vec::new();
++    let mut push = |from: usize, len: usize| match runs.last_mut() {
++        Some((a, n)) if *a + *n == from => *n += len,
++        _ => {
++            if runs.is_empty() {
++                runs.reserve(128);
++            }
++            runs.push((from, len));
++        }
++    };
++    let n = title.len();
++    let mut i = 0;
++    while i + 256 <= n {
++        let mut differ = 0u64;
++        for k in 0..8 {
++            // SAFETY: inside both slices (`i + 256 <= n`); `held` is not
++            // borrowed elsewhere meanwhile.
++            unsafe {
++                let tp = title.as_ptr().add(i + 32 * k);
++                let hp = held.as_mut_ptr().add(i + 32 * k);
++                let now = _mm256_loadu_si256(tp.cast());
++                let same = _mm256_cmpeq_epi32(now, _mm256_loadu_si256(hp.cast()));
++                let mask = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8;
++                if mask != 0 {
++                    _mm256_storeu_si256(hp.cast(), now);
++                }
++                differ |= u64::from(mask) << (8 * k);
++            }
++        }
++        while differ != 0 {
++            let first = differ.trailing_zeros();
++            let count = (differ >> first).trailing_ones();
++            push(i + 4 * first as usize, 4 * count as usize);
++            if first + count >= 64 {
++                break;
++            }
++            differ &= u64::MAX << (first + count);
++        }
++        i += 256;
++    }
++    while i + 4 <= n {
++        if title[i..i + 4] != held[i..i + 4] {
++            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
++            push(i, 4);
++        }
++        i += 4;
++    }
++    runs
++}
++
+ /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
+ /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
+ fn under_wide() -> bool {
+@@ -2857,7 +2930,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
+ 
+ #[cfg(test)]
+ mod merge_tests {
+-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
++    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+ 
+     /// A piece put back takes the GPU's bytes where the copy changed and
+     /// the title's everywhere else, reads and writes title memory only from
+@@ -3053,6 +3126,37 @@ mod merge_tests {
+         }
+     }
+ 
++    /// The fused compare-and-put finds the same runs as [`dword_runs`] and
++    /// leaves the held bytes equal to the title's, for lengths that are and
++    /// are not whole words and whole 256-byte steps.
++    #[test]
++    fn word_runs_put_finds_the_runs_and_puts_the_title_in() {
++        let mut seed = 11u32;
++        let mut random = move || {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            seed >> 8
++        };
++        for round in 0..400 {
++            let n = if round % 3 == 0 { random() as usize % 1500 } else { 4 * (random() as usize % 1200) };
++            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
++            let mut now = was.clone();
++            for _ in 0..random() % 60 {
++                if n == 0 {
++                    break;
++                }
++                let at = random() as usize % n;
++                let len = (random() as usize % 40).min(n - at);
++                for b in &mut now[at..at + len] {
++                    *b = random() as u8;
++                }
++            }
++            let mut held = was.clone();
++            let runs = word_runs_put(0x1000, &now, &mut held);
++            assert_eq!(runs, dword_runs(0x1000, &now, &was, 0), "round {round}");
++            assert!(held == now, "round {round}: held is not the title afterwards");
++        }
++    }
++
+     #[test]
+     fn changed_runs_are_exactly_the_bytes_that_differ() {
+         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
+@@ -4755,6 +4859,10 @@ impl Shadow {
+         };
+         let whole = !known && card.before.get().is_none();
+         let start = self.start as usize;
++        // The card's dirty runs of all the pages, given in one go (one taking
++        // of its lock, not one a page), and the counts added once.
++        let mut card_runs: Vec<(usize, usize)> = Vec::new();
++        let (mut looked, mut same, mut put, mut pieces) = (0u64, 0u64, 0u64, 0u64);
+         TITLE.with_borrow_mut(|title| {
+             title.resize(PAGE, 0);
+             let mut at = from;
+@@ -4769,24 +4877,36 @@ impl Shadow {
+                 // refresh lie apart.
+                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
++                let runs = if whole {
++                    held.copy_from_slice(title);
++                    vec![(0, n)]
++                } else {
++                    // Compared and put in in one pass.
++                    word_runs_put(at, title, held)
++                };
+                 for &(a, len) in &runs {
+-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                     self.changed(at - start + a, at - start + a + len);
++                    card_runs.push((at - start + a, at - start + a + len));
+                 }
+-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                 if let Some(was) = was {
+                     crate::host::upcheck::note(self.id, at - start, &was, held);
+                 }
+-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
++                looked += n as u64;
+                 if runs.is_empty() {
+-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
++                    same += n as u64;
+                 }
+-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
++                put += runs.iter().map(|r| r.1 as u64).sum::<u64>();
++                pieces += runs.len() as u64;
+                 at += n;
+             }
+         });
++        self.card_changed_runs(card_runs.into_iter());
++        SEND[0].fetch_add(looked, Ordering::Relaxed);
++        if same > 0 {
++            SEND[1].fetch_add(same, Ordering::Relaxed);
++        }
++        SEND[2].fetch_add(put, Ordering::Relaxed);
++        SEND[3].fetch_add(pieces, Ordering::Relaxed);
+         to - from
+     }
+ 

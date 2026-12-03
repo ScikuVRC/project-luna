@@ -1,0 +1,205 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index e3a7be8b..ce054ce6 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4578,7 +4578,7 @@ impl State {
+                 // list changed since: nothing to do again.
+                 let once = ready_once() && selected.is_empty() && !group.has_uav;
+                 if once
+-                    && known.epoch == list.epoch()
++                    && known.epoch == list.write_epoch()
+                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                 {
+                     if *depth {
+@@ -4610,8 +4610,9 @@ impl State {
+                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                     // (The epoch as it is now: what this changed itself it
+-                    // need not do again.)
+-                    let epoch = list.epoch();
++                    // need not do again. The write epoch: a texture first
++                    // sampled meanwhile changes nothing found ready.)
++                    let epoch = list.write_epoch();
+                     if known.epoch != epoch {
+                         known.epoch = epoch;
+                         known.ready.clear();
+@@ -4669,7 +4670,7 @@ impl State {
+                     let was = (listed.ready, listed.tabled);
+                     if let Some(kind) = kind {
+                         let tested = TESTED_DEPTH.get();
+-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
++                        if kind == ResourceType::Srv && listed.ready.0 == list.write_epoch() && listed.ready.1 == tested.0 {
+                             if listed.ready.2 {
+                                 TESTED_DEPTH.set((tested.0, true));
+                             }
+@@ -4680,7 +4681,7 @@ impl State {
+                             let depth = TESTED_DEPTH.get().1;
+                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+-                                listed.ready = (list.epoch(), tested.0, depth);
++                                listed.ready = (list.write_epoch(), tested.0, depth);
+                             }
+                         }
+                     }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 66710676..7906227e 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1341,6 +1341,10 @@ pub(crate) struct HostList {
+     /// depends on ([`HostList::changed_something`]); no two lists have the
+     /// same.
+     epoch: std::sync::atomic::AtomicU64,
++    /// As `epoch`, but not moved by a texture's first use in the list in a
++    /// read-only state ([`HostList::transition`]): what draws found ready
++    /// stays ready ([`HostList::write_epoch`]).
++    write_epoch: std::sync::atomic::AtomicU64,
+     /// The title calls that may record into the list ([`HostList::title_call`]).
+     title_calls: std::sync::atomic::AtomicU64,
+     /// The run of indirect executions the list's last one belongs to
+@@ -4309,6 +4313,11 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
+         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
+ }
+ 
++/// See [`HostList::write_epoch`] (`VICTORY_WRITE_EPOCH=0`: off).
++fn write_epoch_on() -> bool {
++    crate::toggled!("VICTORY_WRITE_EPOCH")
++}
++
+ /// See [`HostList::defer_gpu_write`].
+ fn declare_once() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+@@ -4628,6 +4637,7 @@ impl Host {
+                 batch_args: Mutex::default(),
+                 coming: Mutex::default(),
+                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
++                write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                 indirect_run: Mutex::default(),
+                 holding: std::sync::atomic::AtomicBool::new(false),
+@@ -7012,6 +7022,17 @@ impl HostList {
+     /// buffers up to date depends on: a texture's state, a twin, what was
+     /// refreshed.
+     pub(crate) fn changed_something(&self) {
++        let now = next_epoch();
++        self.epoch.store(now, Ordering::Relaxed);
++        self.write_epoch.store(now, Ordering::Relaxed);
++    }
++
++    /// A texture's first use in the list, in a read-only state: it changes
++    /// nothing a draw already found ready (only `epoch` moves). From
++    /// RAZDA4A XEN (GPL-3.0-or-later, commit 491bbc7): in a dense scene each
++    /// newly sampled texture made every later draw of the list check all of
++    /// its tables again.
++    fn changed_read_only(&self) {
+         self.epoch.store(next_epoch(), Ordering::Relaxed);
+     }
+ 
+@@ -7020,6 +7041,13 @@ impl HostList {
+         self.epoch.load(Ordering::Relaxed)
+     }
+ 
++    /// The epoch what draws found ready is kept by: as [`HostList::epoch`],
++    /// but for the first read-only uses of textures
++    /// ([`HostList::changed_read_only`]). `VICTORY_WRITE_EPOCH=0`: the epoch.
++    pub(crate) fn write_epoch(&self) -> u64 {
++        if write_epoch_on() { self.write_epoch.load(Ordering::Relaxed) } else { self.epoch() }
++    }
++
+     /// A title call that may record into the list (all but indirect
+     /// executions and calls that only change what the next draw or dispatch
+     /// binds, `crate::list`): the indirect execution held back, if one is,
+@@ -7092,7 +7120,13 @@ impl HostList {
+         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+             std::collections::hash_map::Entry::Vacant(v) => {
+                 v.insert((wanted, wanted, copy));
+-                self.changed_something();
++                // DEPTH_READ | NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
++                const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
++                if wanted != 0 && wanted & !READ_ONLY == 0 {
++                    self.changed_read_only();
++                } else {
++                    self.changed_something();
++                }
+                 None
+             }
+             std::collections::hash_map::Entry::Occupied(mut o) => {
+diff --git a/crates/victory-loader/src/crash.rs b/crates/victory-loader/src/crash.rs
+index f22dbabc..0e1e6fa4 100644
+--- a/crates/victory-loader/src/crash.rs
++++ b/crates/victory-loader/src/crash.rs
+@@ -650,6 +650,42 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
+     frames
+ }
+ 
++/// The address ranges of the title's images (first, past the last), for the
++/// unwinder to tell the title's frames from ours without a lock or an
++/// allocation (it runs while the thread it reads is suspended, maybe holding
++/// the heap's lock). A base is set first, its end after.
++static TITLE_IMAGES: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 32] =
++    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 32];
++
++/// A title image was mapped at `base`: its range is noted for the unwinder.
++pub(crate) fn note_title_image(base: usize) {
++    if base == 0 {
++        return;
++    }
++    // SAFETY: a mapped PE image: the DOS header's `e_lfanew` at 0x3c, and the
++    // PE32+ optional header's `SizeOfImage` at 0x50 into the NT headers.
++    let size = unsafe {
++        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
++        ((nt + 0x50) as *const u32).read_unaligned() as usize
++    };
++    for (first, past) in &TITLE_IMAGES {
++        if first.load(std::sync::atomic::Ordering::Acquire) == base
++            || first.compare_exchange(0, base, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok()
++        {
++            past.store(base + size, std::sync::atomic::Ordering::Release);
++            return;
++        }
++    }
++}
++
++/// Whether `pc` lies in one of the title's images.
++fn in_title(pc: usize) -> bool {
++    TITLE_IMAGES.iter().any(|(first, past)| {
++        let first = first.load(std::sync::atomic::Ordering::Acquire);
++        first != 0 && pc >= first && pc < past.load(std::sync::atomic::Ordering::Acquire)
++    })
++}
++
+ /// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
+ #[repr(C, align(16))]
+ pub(crate) struct Aligned16(pub(crate) CONTEXT);
+@@ -664,10 +700,19 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
+     let mut aligned = Aligned16(context);
+     let context = &mut aligned.0;
+     frames.push(context.Rip);
++    // `RtlVirtualUnwind` reads the frame's saved registers and return address
++    // above `rsp`, as far as the function's unwind codes say. In the title's
++    // code that went past a stack's top into memory that is not there (the
++    // profiler's sampling thread faulted reading 0x1a98 bytes past it,
++    // 2026-11-29): through the title's frames unwinding goes on only while a
++    // frame this size still fits. Ours, the system's and the driver's are
++    // unwound to the top.
++    const ROOM: usize = 16 << 10;
+     while frames.len() < MAX_FRAMES {
+         // Stop where reading the stack would fault inside this handler.
+         let rsp = context.Rsp as usize;
+-        if rsp < low || rsp + 8 > high {
++        let room = if in_title(context.Rip as usize) { ROOM } else { 8 };
++        if rsp < low || rsp.saturating_add(room) > high {
+             break;
+         }
+         let mut image = 0;
+diff --git a/crates/victory-loader/src/threads.rs b/crates/victory-loader/src/threads.rs
+index 903aebd4..d48120a6 100644
+--- a/crates/victory-loader/src/threads.rs
++++ b/crates/victory-loader/src/threads.rs
+@@ -34,6 +34,7 @@ pub(crate) fn mapped(image: &LoadedImage) {
+     // SAFETY: reads our own static, so the linker keeps it (and its section).
+     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
+     let image = Arc::new(image.clone());
++    crate::crash::note_title_image(image.base());
+     let mut images = images();
+     images.retain(|m| m.image.base() != image.base());
+     images.push(Mapped {

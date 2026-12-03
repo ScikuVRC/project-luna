@@ -1,0 +1,37 @@
+<p align="center"><img src="assets/logo.svg" alt="Project Luna" width="560"></p>
+
+# Project Luna
+
+**For educational purposes only.**
+
+Project Luna is a personal learning project about performance: how a translation layer that runs a console title's own code on a Windows PC spends its CPU and GPU time, and what it takes to reach a steady 30 frames per second without frame generation.
+
+- **Legally owned copy.** All testing is done with a legal dump of a game the author owns, made from their own copy.
+- **No piracy.** Under no circumstances do we accept piracy. Nothing here helps anyone obtain, share or run a game they do not own, and requests of that kind will be ignored.
+- **No game files.** This repository holds no game files of any kind: no executables, no assets, no shader dumps, no saves, no screenshots. It holds notes, measurements, scripts and source patches only.
+- **No executables.** No builds are published here.
+
+The work builds on open-source GPL-3.0 software, and the patches here are under the same licence. Credit to the original authors is kept in the notes and patches.
+
+## Where to start
+
+| File | Contents |
+| --- | --- |
+| **[findings.md](findings.md)** | What has been learned, in short: where the frame time goes, what helped, what did not, and why. Start here. |
+| **[progress.md](progress.md)** | The full log: every round of work, with measurements, in order (newest first). |
+| `data/results.csv` | Every benchmark run, one line each. |
+| `patches/` | Source changes that were built and measured. `patches/experiments/` holds the ones that gave no gain, kept for the record. |
+| `scripts/` | The unattended benchmark (`run-test.ps1`) and profiling capture scripts. |
+| `tools/` | Python helpers used for the analysis. |
+| `settings/victory-settings.txt` | The settings file used for the current test runs. |
+
+## Test machine
+
+Ryzen 7 5800X3D (8 cores / 16 threads), RTX 5080, 32 GB RAM, Windows 11 Pro.
+
+## How runs are measured
+
+- One walk route of 140 s from the same save, started by the benchmark script, with no one at the controls.
+- Frame pacing is recorded by PresentMon from outside the process, as well as by the layer's own frame log.
+- Tests are native: DLSS off, frame generation off, ray tracing off, unless a section says otherwise.
+- Identical runs vary by about 1 fps, so smaller differences are treated as noise.

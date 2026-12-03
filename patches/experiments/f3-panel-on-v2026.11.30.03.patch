@@ -1,0 +1,297 @@
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 7ffc2d9d..aab8bd08 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+-use super::font::{colours, glyph};
++use super::font::glyph;
+ use super::{Host, HostList, transition};
+ 
+ /// How often the numbers change.
+@@ -28,11 +28,75 @@ const EVERY: Duration = Duration::from_millis(500);
+ /// A character's dots, and with the space beside and below it.
+ const GLYPH: (u32, u32) = (5, 7);
+ const CELL: (u32, u32) = (6, 9);
+-/// Characters in a line, lines, and the box's rim in dots.
++/// Characters in a line, lines, and the box's rim in dots. (Fourteen lines:
++/// with thirteen the last of [`text`]'s, the graphs' legend, was never shown.)
+ const COLUMNS: u32 = 40;
+-const LINES: u32 = 13;
++const LINES: u32 = 14;
+ const RIM: u32 = 3;
+ 
++/// The colours of the panel's box, by number ([`palette`]): the black of the
++/// box, white, and the tints of a line ([`Panel`]'s `tints`).
++const BLACK: u8 = 0;
++const WHITE: u8 = 1;
++const GREEN: u8 = 2;
++const YELLOW: u8 = 3;
++const RED: u8 = 4;
++const GREY: u8 = 5;
++const RGB: [(u8, u8, u8); 6] = [(0, 0, 0), (255, 255, 255), (90, 230, 90), (255, 210, 60), (255, 90, 80), (150, 150, 150)];
++
++/// The pixels of [`RGB`] in a swap chain's format, none for another.
++fn palette(format: DXGI_FORMAT) -> Option<Vec<Vec<u8>>> {
++    // An f32 of 0 to 1 as the bits of an f16 (normal numbers, or 0).
++    let half = |v: f32| -> u16 {
++        let bits = v.to_bits();
++        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
++        if v <= 0.0 || exp <= 0 { 0 } else { ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16 }
++    };
++    let ten = |v: u8| u32::from(v) * 1023 / 255;
++    let pixel = |(r, g, b): (u8, u8, u8)| -> Option<Vec<u8>> {
++        Some(match format {
++            DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
++            DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
++            DXGI_FORMAT_R10G10B10A2_UNORM => (ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes().to_vec(),
++            DXGI_FORMAT_R16G16B16A16_FLOAT => [r, g, b, 255]
++                .into_iter()
++                .flat_map(|v| half(f32::from(v) / 255.0).to_le_bytes())
++                .collect(),
++            _ => return None,
++        })
++    };
++    RGB.iter().map(|&rgb| pixel(rgb)).collect()
++}
++
++/// The F3 panel's size: off, as large as before, or larger (F3 again).
++static LARGE: AtomicBool = AtomicBool::new(false);
++
++/// Pixels to a dot of the F3 panel for a picture that high: about one per
++/// 430 lines (3 at 1080 and 1440, 5 at 2160; it was one per 540, 2 at 1080
++/// and 1440, a 5 by 7 dot font 10 by 14 pixels, too small to read across a
++/// room), and half as much again when F3 asked for it larger;
++/// `VICTORY_PANEL_SCALE=<1 to 8>` sets the first.
++fn panel_scale(height: u32) -> u32 {
++    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
++    let asked = *ASKED.get_or_init(|| {
++        std::env::var("VICTORY_PANEL_SCALE").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.clamp(1, 8))
++    });
++    let base = asked.unwrap_or(((height + 216) / 432).max(1));
++    if LARGE.load(Ordering::Relaxed) { base + (base / 2).max(1) } else { base }
++}
++
++/// A line's tint for a frame rate: green at 30 and over, yellow from 25,
++/// red under.
++fn fps_tint(fps: f64) -> u8 {
++    if fps >= 30.0 {
++        GREEN
++    } else if fps >= 25.0 {
++        YELLOW
++    } else {
++        RED
++    }
++}
++
+ /// Graphs under the text (FPS, the game's CPU, its memory, the card's
+ /// memory): each [`GRAPH`] dots high with [`GRAPH_GAP`] below, one sample a
+ /// dot across the box, the newest on the right (two minutes at [`EVERY`]).
+@@ -80,7 +144,16 @@ fn watch_f3() {
+         let _ = std::thread::Builder::new().name("panel keys".into()).spawn(|| loop {
+             std::thread::sleep(Duration::from_millis(10));
+             if pressed() {
+-                shown().fetch_xor(true, Ordering::Relaxed);
++                // Hidden, shown, shown larger, hidden.
++                if !shown().load(Ordering::Relaxed) {
++                    LARGE.store(false, Ordering::Relaxed);
++                    shown().store(true, Ordering::Relaxed);
++                } else if LARGE.load(Ordering::Relaxed) {
++                    LARGE.store(false, Ordering::Relaxed);
++                    shown().store(false, Ordering::Relaxed);
++                } else {
++                    LARGE.store(true, Ordering::Relaxed);
++                }
+             }
+         });
+     });
+@@ -176,15 +249,32 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
+     within + high >= GRAPH - 1
+ }
+ 
+-/// The box as rows of `pitch` bytes.
+-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
++/// The box as rows of `pitch` bytes: its lines' dots in their tints (by
++/// line, [`palette`]'s numbers; white for a line with none), the graphs in
++/// white, on black.
++fn painted(
++    lines: &[String],
++    tints: &[u8],
++    graphs: &[Vec<f32>],
++    shape: Shape,
++    scale: u32,
++    palette: &[Vec<u8>],
++    pitch: usize,
++) -> Vec<u8> {
+     let (width, height) = size(shape, scale);
+-    let bytes = colours[0].len();
++    let bytes = palette[usize::from(BLACK)].len();
+     let mut out = vec![0; pitch * height as usize];
+     for y in 0..height / scale {
+         let top = pitch * (y * scale) as usize;
++        // The tint of the line this row of dots is in.
++        let tint = y
++            .checked_sub(RIM)
++            .filter(|&row| row < shape.lines * CELL.1)
++            .and_then(|row| tints.get((row / CELL.1) as usize).copied())
++            .unwrap_or(WHITE);
++        let ink = &palette[usize::from(tint).min(palette.len() - 1)];
+         for x in 0..width / scale {
+-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
++            let colour = if lit(lines, graphs, shape, x, y) { ink } else { &palette[usize::from(BLACK)] };
+             for i in 0..scale {
+                 let at = top + (x * scale + i) as usize * bytes;
+                 out[at..at + bytes].copy_from_slice(colour);
+@@ -402,7 +492,7 @@ unsafe impl Send for Buffers {}
+ impl Buffers {
+     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+         let (width, height) = size(shape, scale);
+-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
++        let pitch = (width * palette(format)?[usize::from(BLACK)].len() as u32).next_multiple_of(256);
+         let bytes = u64::from(pitch) * u64::from(height);
+         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+         let heap = D3D12_HEAP_PROPERTIES {
+@@ -429,9 +519,9 @@ impl Buffers {
+         Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+     }
+ 
+-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
+-        let Some(colours) = colours(self.format) else { return };
+-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
++    fn write(&mut self, lines: &[String], tints: &[u8], graphs: &[Vec<f32>]) {
++        let Some(palette) = palette(self.format) else { return };
++        let picture = painted(lines, tints, graphs, self.shape, self.scale, &palette, self.pitch as usize);
+         self.turn = (self.turn + 1) % UPLOADS;
+         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
+         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+@@ -488,6 +578,9 @@ pub(super) struct Panel {
+     cost: Duration,
+     before: Counters,
+     lines: Vec<String>,
++    /// Each line's tint ([`palette`]'s numbers): the frame rate's by how
++    /// near it is to 30, the panel's own cost and the legend in grey.
++    tints: Vec<u8>,
+     changed: bool,
+     buffers: Option<Buffers>,
+     failed: bool,
+@@ -513,6 +606,7 @@ impl Panel {
+             cost: Duration::ZERO,
+             before: Counters::default(),
+             lines: Vec::new(),
++            tints: Vec::new(),
+             changed: false,
+             buffers: None,
+             failed: false,
+@@ -579,6 +673,15 @@ impl Panel {
+         let ms = elapsed.as_secs_f64() * 1e3 / frames;
+         let pc = self.sample(1e3 / ms.max(0.001), host);
+         self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
++        self.tints = vec![WHITE; self.lines.len()];
++        if let Some(first) = self.tints.first_mut() {
++            *first = fps_tint(1e3 / ms.max(0.001));
++        }
++        // (The last two: what the panel costs, and the graphs' legend.)
++        let n = self.tints.len();
++        for tint in self.tints.iter_mut().skip(n.saturating_sub(2)) {
++            *tint = GREY;
++        }
+         self.changed = true;
+         (self.since, self.frames, self.worst) = (now, 0, 0.0);
+         self.cost = now.elapsed();
+@@ -595,8 +698,8 @@ impl Panel {
+         format: DXGI_FORMAT,
+     ) {
+         // A failed making of the buffers gives up on this picture only: a
+-        // resize (or a format change) tries again.
+-        let scale = scale(height);
++        // resize (or a format change, or F3's larger size) tries again.
++        let scale = panel_scale(height);
+         if self.failed && self.failed_at == Some((format, scale)) {
+             return;
+         }
+@@ -618,7 +721,7 @@ impl Panel {
+         }
+         let Some(buffers) = &mut self.buffers else { return };
+         if std::mem::take(&mut self.changed) {
+-            buffers.write(&self.lines, &self.history);
++            buffers.write(&self.lines, &self.tints, &self.history);
+         }
+         buffers.copy(&list.list, back, (0, 0), (width, height));
+         self.cost += began.elapsed();
+@@ -685,7 +788,7 @@ impl Notice {
+         }
+         let Some(buffers) = &mut self.buffers else { return };
+         if !std::mem::replace(&mut self.written, true) {
+-            buffers.write(&self.lines, &[]);
++            buffers.write(&self.lines, &[], &[]);
+         }
+         let (w, _) = size(self.shape, scale);
+         let at = (width.saturating_sub(w) / 2, 24 * scale);
+@@ -956,7 +1059,7 @@ impl Advisor {
+                 lines.extend(FIRST_START.map(str::to_owned));
+             }
+             lines.resize(ADVISOR.lines as usize, String::new());
+-            buffers.write(&lines, &[]);
++            buffers.write(&lines, &[], &[]);
+         }
+         let (w, _) = size(ADVISOR, scale);
+         buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+@@ -1038,8 +1141,9 @@ mod tests {
+         for scale in [1, 2, 4] {
+             let (width, height) = size(PANEL, scale);
+             let pitch = (width * 4).next_multiple_of(256) as usize;
+-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
+-            let picture = painted(&lines, &[], PANEL, scale, colours, pitch);
++            let palette = palette(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
++            let colours = [palette[usize::from(BLACK)].as_slice(), palette[usize::from(WHITE)].as_slice()];
++            let picture = painted(&lines, &[], &[], PANEL, scale, &palette, pitch);
+             assert_eq!(picture.len(), pitch * height as usize);
+             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
+             // The rim is black, the first letter's top row lit in its middle.
+@@ -1054,6 +1158,44 @@ mod tests {
+         }
+     }
+ 
++    /// The palette's black and white are the font's in every format, and a
++    /// tinted line is painted in its tint, the next line in white.
++    #[test]
++    fn lines_are_painted_in_their_tints() {
++        for format in [
++            DXGI_FORMAT_R8G8B8A8_UNORM,
++            DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_FORMAT_R10G10B10A2_UNORM,
++            DXGI_FORMAT_R16G16B16A16_FLOAT,
++        ] {
++            let (palette, font) = (palette(format).unwrap(), super::super::font::colours(format).unwrap());
++            assert_eq!((palette[usize::from(BLACK)].as_slice(), palette[usize::from(WHITE)].as_slice()), (font[0], font[1]));
++            assert!(palette.iter().all(|p| p.len() == font[0].len()));
++        }
++        assert_eq!(palette(DXGI_FORMAT_B8G8R8A8_UNORM).unwrap()[usize::from(RED)], [80, 90, 255, 255]);
++        let rgba = palette(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
++        assert_eq!(rgba[usize::from(GREEN)], [90, 230, 90, 255]);
++        let lines = vec!["I".to_owned(), "I".to_owned()];
++        let pitch = (size(PANEL, 1).0 * 4).next_multiple_of(256) as usize;
++        let picture = painted(&lines, &[GREEN], &[], PANEL, 1, &rgba, pitch);
++        let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
++        assert_eq!(at(RIM + 2, RIM), rgba[usize::from(GREEN)].as_slice());
++        assert_eq!(at(RIM + 2, RIM + CELL.1), rgba[usize::from(WHITE)].as_slice());
++        assert_eq!((fps_tint(31.0), fps_tint(27.0), fps_tint(20.0)), (GREEN, YELLOW, RED));
++    }
++
++    /// The F3 panel is larger than the other boxes, and larger again when
++    /// asked for (`LARGE`).
++    #[test]
++    fn the_panel_grows() {
++        assert_eq!((panel_scale(720), panel_scale(1080), panel_scale(1440), panel_scale(2160)), (2, 3, 3, 5));
++        assert!(panel_scale(1080) > scale(1080));
++        LARGE.store(true, Ordering::Relaxed);
++        let large = panel_scale(1080);
++        LARGE.store(false, Ordering::Relaxed);
++        assert_eq!(large, 4);
++    }
++
+     /// A graph's newest sample is its rightmost column, as high as its value;
+     /// a column with no sample yet is dark but for the dotted bottom line.
+     #[test]

@@ -1,0 +1,104 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 716e2ea5..849819f9 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5453,7 +5453,14 @@ impl HostHeap {
+             let views = views.as_mut()?;
+             if views.recording != recording {
+                 views.recording = recording;
+-                views.made.clear();
++                // With `frame_list_views`, what this thread made earlier in the
++                // same frame still names the same views: kept until the frame
++                // changes or the heap is three quarters full.
++                let frame = crate::frame::current();
++                if !frame_list_views() || views.frame != frame || 2 * views.made.len() as u32 >= views.slots / 4 * 3 {
++                    views.frame = frame;
++                    views.made.clear();
++                }
+             }
+             let twins = self.twins.get(index as usize).is_some();
+             let emit = |made: &ListView, views: &ListViews| -> Listed {
+@@ -5476,7 +5483,7 @@ impl HostHeap {
+             // (A constant buffer's bytes are copied for each draw; the host
+             // structure of a ray-tracing structure's view may change with a
+             // build in the same list.)
+-            if at >= ListViews::SLOTS
++            if at >= views.slots
+                 || matches!(view, View::Constant(..))
+                 || tlas_view_va(&view).is_some()
+             {
+@@ -8943,8 +8950,8 @@ void main() {
+             return; // no host GPU here
+         };
+         assert!(beside(views.slot(1)), "a twin of the list's views");
+-        assert!(beside(views.slot(ListViews::SLOTS - 1)), "its last slot");
+-        let past = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.slot(ListViews::SLOTS - 1).ptr + views.step };
++        assert!(beside(views.slot(views.slots - 1)), "its last slot");
++        let past = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.slot(views.slots - 1).ptr + views.step };
+         assert!(!beside(past), "past its slots");
+         assert!(!beside(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }), "no slot");
+         if let Some(staged) = staged(false, 1) {
+@@ -11623,36 +11630,59 @@ struct ListView {
+ /// copies its descriptor.
+ struct ListViews {
+     recording: u64,
++    /// The frame ([`crate::frame::current`]) the descriptors were made in:
++    /// with [`frame_list_views`] they serve every recording of that frame.
++    frame: u64,
++    /// The slots of `heap` ([`ListViews::SLOTS`], or [`ListViews::SLOTS_FRAME`]
++    /// with [`frame_list_views`]).
++    slots: u32,
+     heap: ID3D12DescriptorHeap,
+     step: usize,
+     start: usize,
+     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+ }
+ 
++/// Whether a thread's descriptors made for its list views serve every
++/// recording it translates in one frame (`VICTORY_LIST_VIEWS_FRAME=1`; off by
++/// default: only the recording they were made for, as before).
++///
++/// A frame's ~200 lists share most of their views, and per recording each was
++/// made again (a `CreateShaderResourceView` and its raw twin, some 12,000 a
++/// frame): 11% of the recording threads' time in the world (profile-run-2,
++/// 2026-11-29, v2026.11.28.03). Kept for the frame, the recording threads
++/// spent 4.5% less CPU there. A frame's views need more room than one
++/// recording's: [`ListViews::SLOTS_FRAME`].
++fn frame_list_views() -> bool {
++    crate::asked_for!("VICTORY_LIST_VIEWS_FRAME")
++}
++
+ impl ListViews {
+     const SLOTS: u32 = 8192;
++    /// The slots with [`frame_list_views`].
++    const SLOTS_FRAME: u32 = 32768;
+ 
+     fn new() -> Option<ListViews> {
+         let host = host()?;
++        let slots = if frame_list_views() { Self::SLOTS_FRAME } else { Self::SLOTS };
+         // SAFETY: plain object creation.
+         unsafe {
+             let heap: ID3D12DescriptorHeap = host
+                 .device
+                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-                    NumDescriptors: Self::SLOTS,
++                    NumDescriptors: slots,
+                     ..Default::default()
+                 })
+                 .ok()?;
+             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+-            LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
+-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
++            LIST_VIEW_SLOTS.with(|range| range.set((start, start + slots as usize * step)));
++            Some(ListViews { recording: 0, frame: 0, slots, heap, step, start, made: Default::default() })
+         }
+     }
+ 
+     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
++        debug_assert!(i < self.slots && !windows::core::Interface::as_raw(&self.heap).is_null());
+         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+     }
+ }
