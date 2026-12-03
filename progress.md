@@ -2,7 +2,30 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-03):** the work is now called Project Luna and runs local only. On the heavier save: **Series S native 23.4 fps, Series X 1440p native 21.1 fps** (PresentMon, walk route). Two speed-ups from lew's tree tested: title affinity `free` 22.9 fps mean over four runs against 21.1 (steadier; awaiting the user's OK for the settings), same-stores about -4 fps (rejected). Game RAM is now capped at 16 GB by the launcher, at no measured cost. Short version: [findings.md](findings.md).
+**Status (2026-12-03):** on the heavier save: **Series S native 23.8 fps, Series X 1440p native 22-23 fps** (release `Luna.exe`, title affinity `free`, PresentMon, walk route). The refresh cost is re-protecting memory blocks, not copying; changing protections outside our lock gave no gain. About one run in five is slow from the start (refreshes 2-3 times as slow), cause not found yet. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-03 (afternoon): the refresh, measured and one change tried
+
+**Where the refresh time goes** (Series X 1440p native, diagnostics build, walk route):
+- The submitting thread spends about 12-14 ms a frame on refreshes: about 8,000 a frame, of which about 6,900 are known in advance to copy nothing. Sifting those out takes under 1 ms; asking Windows ahead takes nothing.
+- The rest, about 8.5 ms, is the copies on the threads. The bytes are few (about 10 MB of written pages a frame). The cost is **making blocks read-only again**: about 450-600 blocks of 64 KiB a frame, 12.5 ms of protection changes a frame on all threads (about 21 microseconds each), plus about 6 ms a frame of threads waiting for the guards' lock.
+- New counters (`made read-only per frame` in the diagnostics log): about 440 calls for 570 blocks, **1.3 blocks a call**, and the blocks are spread out (about 1,800 distinct blocks a second, each made read-only again only 0.3 times a frame). Joining blocks into fewer calls would save little, and no small set of blocks is cycling.
+
+**Tried: changing the protection outside the guards' lock** (`VICTORY_PROTECT_UNLOCKED=1`, off by default; patch in `patches/experiments/`):
+- The idea: the refresh threads held the guards' lock through each slow protection change, so they queued behind each other.
+- The first version crashed the game during loading. A write fault that came the locked way found the block read-only but not yet in the guards' notes, could not open it, and passed the fault to the game. Fixed: blocks being protected outside the lock are opened by the locked way too, a per-block count of openings is compared across the unlocked time, and a block opened meanwhile is made writable again and told as written. After the fix: no crash, 72 guard tests pass.
+- Release build, off / on interleaved:
+
+| Run | fps | Refreshes on the submitting thread |
+| --- | --- | --- |
+| Off (a) | 22.3 | 14.1 ms |
+| On (a) | 22.1 | 15.0 ms |
+| Off (b) | 15.3 | 32.4 ms |
+| On (b) | 22.9 | 14.0 ms |
+
+- **No gain.** Leaving out the slow run, on and off are the same. Only about a third of the calls run outside the lock (the rest go through other routes), and those take longer: Windows changes protections one at a time per process, so the queue moved from our lock into Windows.
+
+**Found on the way: slow runs.** About one run in five is slow from start to end: 15.3 and 18.6 fps instead of 22-23, the refreshes taking 32-50 ms a frame instead of 14, with the same number of refreshes. It happened with title affinity default and `free`, and with the lock change off. Cause not found yet; it may be worth more than any tuning here.
 
 ## 2026-12-03: renamed, Series X, and lew's tree compared
 
