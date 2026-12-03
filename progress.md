@@ -27,6 +27,24 @@
 
 **Found on the way: slow runs.** About one run in five is slow from start to end: 15.3 and 18.6 fps instead of 22-23, the refreshes taking 32-50 ms a frame instead of 14, with the same number of refreshes. It happened with title affinity default and `free`, and with the lock change off. Cause not found yet; it may be worth more than any tuning here.
 
+### The slow runs, narrowed (2026-12-03, evening)
+
+16 walks on the diagnostic build (Series X 1440p, LOD 0.5, affinity `free`, lock change off): 15 at 21.9-23.3 fps, one at 19.0.
+
+| | Slow walk | Normal walks |
+| --- | --- | --- |
+| Buffer copy speed (stats lines 2 to end) | 1.9 GB/s | 3.8-4.0 GB/s |
+| Copied per frame | ~66 MB | 56-73 MB |
+| Refreshes per frame | same | same |
+| "Copying on the threads" | 32.3 ms | 9.3-10.4 ms |
+| Blocks made read-only per frame | 538 (9.1 ms) | 508-577 (9.4-11.0 ms) |
+| Waiting for the guards' lock | 3.5 ms | 4.5-6.4 ms |
+
+- **A slow run is the same copies at half the speed, for the whole run.** The speed drops by the second stats line and stays down.
+- **Ruled out:** re-protecting blocks and the guards' lock (same as normal), free RAM and page faults, the memory layout, write-combined totals, how many blocks are guarded, heap pages changed, and anything in the start-up log (no line kind differs).
+- **Being tested:** the graphics card's PCIe link. Our copies cross PCIe into the card's memory (`VICTORY_WC_BAR=1`), and the link idles at Gen 1. Eight walks logged it once a second: all held Gen 4 x16 while busy, but none of those eight was slow, so it is not settled yet.
+- If the link holds Gen 4 in a slow run too, the next suspect is where the driver puts our upload memory in that run.
+
 ## 2026-12-03: renamed, Series X, and lew's tree compared
 
 **Renamed.** The test exes are `Scarlet\luna*.exe`; `luna-classes.exe` is the current stable build (sha256 `FBB6B54F...`, built from v2026.11.30.03 plus our changes). The launch scripts look for `luna.exe` first. A check run of the renamed setup passed: gameplay reached after 87 s, 140 s walk with no crash.

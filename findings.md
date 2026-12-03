@@ -69,10 +69,10 @@ lew shared a private tree (GPL-3.0) with permission. It started from an older ba
 - The refresh cost is not copying. It is **making memory blocks read-only again** after the game writes them, so the next write is caught: about 450-600 blocks of 64 KiB a frame, about 21 microseconds each, 12.5 ms a frame on all threads, plus about 6 ms a frame waiting for the lock that guards them.
 - The blocks are spread out: 1.3 blocks per call, each block re-protected about 0.3 times a frame. Joining calls would save little.
 - **Changing the protection outside our lock** (`VICTORY_PROTECT_UNLOCKED=1`): no gain (22.1 / 22.9 fps against 22.3). Windows does these changes one at a time per process, so the wait only moved into Windows.
-- **Slow runs:** about one walk in five runs at 15-19 fps from start to end, with refreshes 2-3 times as slow. Cause not found yet.
+- **Slow runs:** some walks run at 15-19 fps from start to end (3 of the last ~60). **A slow run makes the same copies at half the speed** (1.9 GB/s against 3.8-4.0 GB/s) for the whole run. Re-protects, the guards' lock, RAM, page faults and start-up are all the same as in normal runs. Being tested: the graphics card's PCIe link (Gen 4 x16 in eight normal walks; no slow walk logged yet).
 
 ## Next
 
-1. Find what makes a run slow from the start (refreshes 2-3 times as slow).
+1. Find why copies sometimes run at half speed for a whole run (PCIe link, then where the driver puts upload memory).
 2. The refresh cost on the submitting thread: fewer checks of memory that has not changed.
 3. The per-draw buffer lookup and descriptor work.
