@@ -44,6 +44,7 @@
 - **Ruled out:** re-protecting blocks and the guards' lock (same as normal), free RAM and page faults, the memory layout, write-combined totals, how many blocks are guarded, heap pages changed, and anything in the start-up log (no line kind differs).
 - **Being tested:** the graphics card's PCIe link. Our copies cross PCIe into the card's memory (`VICTORY_WC_BAR=1`), and the link idles at Gen 1. Eight walks logged it once a second: all held Gen 4 x16 while busy, but none of those eight was slow, so it is not settled yet.
 - If the link holds Gen 4 in a slow run too, the next suspect is where the driver puts our upload memory in that run.
+- **Hunt with live detection:** 16 more walks of 75 s, each with the PCIe link, the CPU clock and a Windows kernel trace in a rolling buffer, and a watcher that saves the trace the moment the copy speed drops. None was slow: copies 3.7-4.1 GB/s, 22.1-23.4 fps. Since LOD 0.5 the count is 1 slow walk in 32, and that one only mildly (19.0 fps). Slow runs have become rare; the harness stays ready for one.
 
 ## 2026-12-03: renamed, Series X, and lew's tree compared
 
