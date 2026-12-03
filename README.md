@@ -4,7 +4,9 @@
 
 **For educational purposes only.**
 
-Project Luna is a personal learning project about performance: how a translation layer that runs a console title's own code on a Windows PC spends its CPU and GPU time, and what it takes to reach a steady 30 frames per second without frame generation.
+**Aim: a steady 30 fps, native.** No DLSS, no frame generation: the game's own resolution, rendered and presented as it is.
+
+Project Luna is a personal learning project about performance: how a translation layer that runs a console title's own code on a Windows PC spends its CPU and GPU time, and what it takes to reach that 30 fps.
 
 - **Legally owned copy.** All testing is done with a legal dump of a game the author owns, made from their own copy.
 - **No piracy.** Under no circumstances do we accept piracy. Nothing here helps anyone obtain, share or run a game they do not own, and requests of that kind will be ignored.
@@ -12,6 +14,12 @@ Project Luna is a personal learning project about performance: how a translation
 - **No executables.** No builds are published here.
 
 The work builds on open-source GPL-3.0 software, and the patches here are under the same licence. Credit to the original authors is kept in the notes and patches.
+
+## Using it
+
+You are welcome to use this work: build the patches, run the scripts, try the settings. You need your own legally owned copy of the game, dumped from your own console.
+
+**Use it at your own risk. We are not responsible** for anything that happens from using this work or any build made from it: crashes, lost or damaged saves, hardware problems, account or platform action, or anything else. It is provided as is, with no warranty of any kind (GPL-3.0, sections 15 and 16). Back up your saves first.
 
 ## Where to start
 
