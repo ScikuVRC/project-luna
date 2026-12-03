@@ -46,6 +46,19 @@
 - If the link holds Gen 4 in a slow run too, the next suspect is where the driver puts our upload memory in that run.
 - **Hunt with live detection:** 16 more walks of 75 s, each with the PCIe link, the CPU clock and a Windows kernel trace in a rolling buffer, and a watcher that saves the trace the moment the copy speed drops. None was slow: copies 3.7-4.1 GB/s, 22.1-23.4 fps. Since LOD 0.5 the count is 1 slow walk in 32, and that one only mildly (19.0 fps). Slow runs have become rare; the harness stays ready for one.
 
+### Smaller textures on the card (2026-12-03, night)
+
+lew suggested making textures smaller before they reach the card, to save VRAM. The cheap form of that needs no offline pass: leave out the largest mip level when the host copy is made. A new switch, `VICTORY_TEXTURE_SKIP_MIPS=n` (off by default), does it for block-compressed 2D textures of at least `VICTORY_TEXTURE_SKIP_FROM` texels (1024) on a side. It reuses the path the layer already has for textures made small when the card is full, so the shaders' views are moved down with the copy.
+
+| Walk (Series X 1440p, LOD 0.5) | fps | Card memory in use | Texture copies |
+| --- | --- | --- | --- |
+| Off (a / b) | 23.1 / 22.8 | 14,182 MB | 4,310 MB |
+| Skip 1 level (a / b) | 23.2 / 23.4 | 13,626 MB | 4,111 MB |
+
+- No visible damage in the screenshots: surfaces textured, nothing black or garbled.
+- fps: no change beyond noise.
+- **Little VRAM saved on a 16 GB card**, because the texture queue fills the card up to its budget line either way; the room freed goes to keeping more textures. The switch is for cards with less memory, where it means fewer textures waiting for room.
+
 ## 2026-12-03: renamed, Series X, and lew's tree compared
 
 **Renamed.** The test exes are `Scarlet\luna*.exe`; `luna-classes.exe` is the current stable build (sha256 `FBB6B54F...`, built from v2026.11.30.03 plus our changes). The launch scripts look for `luna.exe` first. A check run of the renamed setup passed: gameplay reached after 87 s, 140 s walk with no crash.
