@@ -64,8 +64,15 @@ lew shared a private tree (GPL-3.0) with permission. It started from an older ba
   - **Title thread affinity left to Windows** (`VICTORY_TITLE_AFFINITY=free`). lew measured -5.7 ms a frame. Our tree already has the switch, off by default. **Here, four runs a side: 22.9 fps mean (22.3-23.3) against 21.1 (18.6-23.0).** The 679 ms hitch of the first round did not come back. `free` is the steadier choice.
   - **Skipping the game's flag writes that change nothing** (`VICTORY_SKIP_SAME_STORES`). It patches five places in build 1.0.2.1, which otherwise trip the write guard every frame. lew measured -1.6 ms a frame and refresh copying cut from 26.5 to 8.4 ms. **Here: about -4 fps, rejected** (17.7 / 18.0 against 21.7 / 22.3). Refreshes took 57.5 ms a frame instead of 15.7: our write guard pays more for blocks that stay locked than lew's does.
 
+## The refresh, measured (2026-12-03)
+
+- The refresh cost is not copying. It is **making memory blocks read-only again** after the game writes them, so the next write is caught: about 450-600 blocks of 64 KiB a frame, about 21 microseconds each, 12.5 ms a frame on all threads, plus about 6 ms a frame waiting for the lock that guards them.
+- The blocks are spread out: 1.3 blocks per call, each block re-protected about 0.3 times a frame. Joining calls would save little.
+- **Changing the protection outside our lock** (`VICTORY_PROTECT_UNLOCKED=1`): no gain (22.1 / 22.9 fps against 22.3). Windows does these changes one at a time per process, so the wait only moved into Windows.
+- **Slow runs:** about one walk in five runs at 15-19 fps from start to end, with refreshes 2-3 times as slow. Cause not found yet.
+
 ## Next
 
-1. Title affinity `free` into the settings, if agreed.
+1. Find what makes a run slow from the start (refreshes 2-3 times as slow).
 2. The refresh cost on the submitting thread: fewer checks of memory that has not changed.
 3. The per-draw buffer lookup and descriptor work.
