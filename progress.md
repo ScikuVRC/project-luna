@@ -2,25 +2,10 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04, `v2026.12.04.05` — 30+ FPS NATIVE ACHIEVED!):** on the heavier save:
-- **Series S native (`PGO + x86-64-v3` + `VICTORY_RECOMP_READBACK=1` + `VICTORY_WIDE_SPIN=150`):** **31.0 fps official route avg** (`4,371 frames` / `141 s`, **31.5 ms median / 31.7 fps**, **48.2 ms p95**, **94.5 ms longest**, **77/141 s (54.6%) ≤ 33.4 ms**, `preparing 25.9 ms`, `submit 27.4 ms`, `translate_cpu 123.2 ms`, `gpu_idle 4.3 ms`, `crashed=false`, `0 errors`) — up **+2.6 fps** over `v2026.12.04.04` (`28.4 fps`) and **+7.2 fps (+30.3%)** over the 2026-12-03 baseline (`23.8 fps`).
+**Status (2026-12-04, `v2026.12.04.04`):** on the heavier save:
+- **Series S native (`PGO + x86-64-v3` AVX2/FMA/BMI2):** **28.4 fps official route avg** (`4,003 frames` / `141 s`, **35.0 ms median**, **33% of seconds ≤ 33.4 ms**, `submit 28.9 ms`, `preparing 27.3 ms`, `translate_cpu 142.8 ms`, `max 35.7 fps`, `0 errors`) — up **+0.75 fps** over `v2026.12.04.03` (`27.65 fps`), **+4.6 fps** over the 2026-12-03 baseline (`23.8 fps`), and **-19.5 ms/frame** `VICTORY_THIN` CPU vs. non-PGO `x86-64-v3`.
 - **Series X 1440p native:** **24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline.
-- Both **`Luna.exe`** (`6EDDC456ACB7AEC0`) and **`Luna-16GB.exe`** (`D2538BD4B65D8D98`) are built with **LLVM PGO + `x86-64-v3`** and include the Heap 0/2 resource alloc+free hook (`VICTORY_RECOMP_READBACK=1`), `VICTORY_WIDE_SPIN=150`, the modernized Project Luna midnight-sky & aurora-mint F3 HUD, thread-local `bcpack` history reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe fix (`Darner #177`), off-thread sweeper, root-arg skip, `SUBMIT_SPLIT=1`, lock-free fast paths, `CopyBatch`, async Opus offload, and Darner #192/#163. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
-
-## 2026-12-04 (Part 5): Breaking 30 FPS Native (`31.0 fps`) — Heap 0/2 Alloc/Free Hook (`VICTORY_RECOMP_READBACK=1`), `WIDE_SPIN=150` & Modernized Luna F3 HUD
-
-1. **Heap 0 / Heap 2 resource alloc & free hook (`VICTORY_RECOMP_READBACK=1`, ported from `ReVIctory` `mem.rs` + `recomp_mem.rs`):**
-   - Clean-room Rust detours (`crates/victory-loader/src/mem_hook.rs` + `crates/victory-gpu/src/recomp_mem.rs`, prologue-verified all-or-nothing) on `vic_AllocResourceMemoryFromHeap0or2` (`+0x2474690`) and `vic_FreeResourceMemoryFromHeap0or2` (`+0x1086b0`), wired into `shadow.rs` (`defer_filtered_write`), `texback.rs` (`skip_texture_readback`), and `picked.rs` (`skip_picked`).
-   - Skips GPU→CPU readbacks on GPU-only allocations (`cpu_access == 0`) and tracks frees in real time.
-   - Non-PGO `x86-64-v3` alone jumped **`25.23 → 27.71 fps (+2.48 fps / +9.8%)`** in paired 60 s uProf walks (`Luna.exe` CPU-s dropped `278.66 → 264.61 s` while rendering +10% more frames), and hit **`29.3 fps / 32.8 ms median`** on a clean 90 s walk.
-2. **Nsight Systems 2026.4 context-switch finding → `VICTORY_WIDE_SPIN=150`:**
-   - Elevated 20 s Nsight Systems 2026.4 trace (`luna-rb1.nsys-rep`) revealed `victory-wide-0` (`7,151/s`), `victory-wide-1` (`7,149/s`), and `victory-submit` (`5,917/s`) parking/waking ~20,200×/s at `WIDE_SPIN=30` (explaining `51.14 CPU-s` in `ntoskrnl.exe`).
-   - Raising `VICTORY_WIDE_SPIN=150` lifted non-PGO `Luna-memhook.exe` to **`29.6 fps` / `33.6 ms` median / `94.5 ms` longest** (first time ever < 100 ms longest across the full 140 s heavy walk!).
-3. **Modernized Project Luna F3 HUD (`crates/victory-gpu/src/host/panel.rs`):**
-   - Aligned with `assets/logo.svg`: midnight-sky vertical gradient (`#141a33 → #0b0f1f`), 7×7 crescent moon badge, lavender → ivory → aurora-mint top gradient bar, and 2-tone area sparklines (13/13 `host::panel` tests pass).
-4. **Final PGO + `x86-64-v3` verification (`Luna.exe` `6EDDC456ACB7AEC0`, Series S native, 140 s heavy save, `VICTORY_SKIP_BINK=1`, `0 errors`):**
-   - **Official `run-test.ps1`:** **31.0 fps** (`4,371 frames` / `141 s`), **31.5 ms median** (31.7 fps), **48.2 ms p95**, **94.5 ms longest**, **77/141 s (54.6%) ≤ 33.4 ms**, `preparing 25.9 ms`, `submit 27.4 ms`, `translate_cpu 123.2 ms`, `gpu_idle 4.3 ms`, `crashed=false`.
-5. Patch: `patches/luna-2026-12-04-memhook-spin150-hud.patch`.
+- Both **`Luna.exe`** (`EBAF7256D6C02A95`) and **`Luna-16GB.exe`** (`4EB6D8A61CAA7141`) are built with **LLVM PGO (1.12 trillion profiled block counts) + `x86-64-v3`**, and include thread-local BC6H/BC7 history ring reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe fix (`Darner #177`), off-thread retirement sweeping (`VICTORY_SWEEP_OFF_THREAD=1`), per-recording root-argument skip (`VICTORY_ROOT_ARG_SKIP=1`), `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30`, lock-free fast paths, `CopyBatch`, async Opus offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
 
 ## 2026-12-04 (Part 4): LLVM PGO + `x86-64-v3`, `bcpack` history reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe (`Darner #177`) & AMD uProf audit
 
