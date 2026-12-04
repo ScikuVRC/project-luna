@@ -2,7 +2,44 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-03):** on the heavier save: **Series S native 23.8 fps, Series X 1440p native 22-23 fps** (release `Luna.exe`, title affinity `free`, PresentMon, walk route). The refresh cost is re-protecting memory blocks, not copying; changing protections outside our lock gave no gain. About one run in five is slow from the start (refreshes 2-3 times as slow), cause not found yet. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+**Status (2026-12-04):** on the heavier save: **Series X 1440p native 24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline by combining per-recording `HostHeap::keep_ref` deduplication (`VICTORY_KEEP_PER_LIST=1`) with Darner's title thread priority cap (`VICTORY_TITLE_PRIORITY_MAX=0`). Both are now on by default in **`Luna.exe`** (`66E2EFD5EF035816`) and **`Luna-16GB.exe`** (`8FCA29AFE030865A`), alongside automatic hardware tuning (`autotune.rs`), the new **Project Luna Neon F3 HUD**, and ported SandBar/Darner fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-04: `keep_ref` deduplication, title priority cap, Auto-Tune & Neon F3 HUD
+
+**1. Per-recording `HostHeap::keep_ref` deduplication (`VICTORY_KEEP_PER_LIST=1`):**
+- Following the 2026-12-03 uProf call-stack profile (D3D12 `AddRef` at 12 CPU-seconds in 60 s, 98% from `HostHeap::keep_ref`), a counter (`VICTORY_KEPT_COUNT=1`) measured **6,266,723 `AddRef`s in 5 s**, of which only **851,415** were distinct per command-list recording (**~86% reduction**).
+- Implemented `KeptBag` on `draw::State` (`make_listed_into`, `raw_at_into`, `raw_uav_at_into`, `constant_at_into`) to hold one COM reference per distinct resource per recording (retained across `tables_done(false)` until `reset`/`Drop` so re-submitted lists stay safe), and batch-level retirement of `between` in `card_steps` (`Slots::write` + sync `constant_slots_batch`) instead of cloning per slot across 11,000 constant views.
+- Unit test added (`kept_bag_deduplicates_across_slots_and_releases`); all 12+ zero-alloc and panel tests pass.
+
+**2. Title thread priority cap (`VICTORY_TITLE_PRIORITY_MAX=0`, ported from Darner #199):**
+- Caps the title's 10 spinning `THREAD_PRIORITY_HIGHEST` job threads at `NORMAL` (`0`) while keeping `TIME_CRITICAL` (audio), stopping them from preempting `victory-submit` and its helper threads.
+
+**Measured on `Luna.exe`** (Series X 1440p native, heavy indoor save, `VICTORY_LOD_SCALE=0.5`, 140 s walk route, 0 errors / 0 crashes):
+
+| Run | Avg FPS | Median | p10 | Min / Max | Submit Thread | List-Threads CPU | GPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Base (a) | 21.40 | 21.6 | 19.4 | 11.4 / 25.2 | 41.0 ms | 175.3 ms/frame | 37.3 ms |
+| Base (b) | 22.02 | 22.2 | 19.2 | 13.4 / 27.3 | 38.1 ms | 171.0 ms/frame | 35.8 ms |
+| `VICTORY_KEEP_PER_LIST=1` | 22.36 | 22.5 | 19.6 | 13.8 / 27.8 | 38.2 ms | **164.6 ms/frame** | 35.2 ms |
+| `VICTORY_TITLE_PRIORITY_MAX=0` | **23.89** | **24.9** | 20.2 | 16.6 / **30.0** | 34.7 ms | 168.3 ms/frame | 34.6 ms |
+| **Both (`KEEP=1` + `PRIO=0`)** | **24.37** | **24.4** | **20.5** | **17.3** / 29.7 | **34.1 ms** | **159.9 ms/frame** | **34.0 ms** |
+
+- **+2.66 fps (+12.3%)** over the 21.71 fps baseline mean, **min FPS 11.4–13.4 → 17.3**, **submit thread 39.6 → 34.1 ms (-5.5 ms/frame)**, and **list-threads CPU 173.2 → 159.9 ms (-13.3 ms/frame)**. Both are now enabled by default in Auto-Tune.
+
+**3. Hardware Auto-Tune (`apps/victory/src/autotune.rs`, `VICTORY_AUTO_TUNE=0` to disable):**
+- Community logs on an **8 GB RTX 5050 Laptop** (Series X pegged at 1–3 fps / 296 ms GPU vs Series S 13–17 fps) and a **12 GB RTX 3060 / 16 GB RAM PC** (Windows trimmed working set to 4.3 GB out of 32 GB private; `procmem` stalled 723–851 ms every 5 s; `VICTORY_SAMPLED_EVICT=1` caused white/grey tree foliage even with >2 GB VRAM free) showed the value of automatic per-machine tuning.
+- At startup (< 5 ms), `Luna.exe` queries CPU threads, physical RAM, and DXGI adapter VRAM:
+  - **≤ 8.5 GB VRAM:** Series S default, `POOL_SMALL=1`, `TEXTURE_SKIP_MIPS=1`, `SAMPLED_EVICT=0`, `TEXTURE_SOFT_MB=2000`.
+  - **9–13 GB VRAM:** Series S default, `POOL_SMALL=1`, `TEXTURE_SKIP_MIPS=1`, `SAMPLED_EVICT=0`, `TEXTURE_SOFT_MB=2400` (`2000` on ≤ 18 GB RAM PCs).
+  - **16+ GB VRAM:** Series X default, `POOL_SMALL=0`, `TEXTURE_SKIP_MIPS=0`, `WC_BAR=1`, `TEXTURE_SOFT_MB=3000`.
+  - **CPU threads:** `≤ 8T → THIN=3, WIDE=1`; `9–16T → THIN=5, WIDE=2`; `> 16T → THIN=6, WIDE=2, SUBMIT_CORE_ALONE=1`.
+  - **Universal defaults:** `PROCESS_MEMORY=0`, `TEXTURE_TURN_SPREAD=1`, `SCREEN_WAIT_MS=500`, `LAND_SKIP=1`, `HELPER_PRIORITY=2`, `GUARD_REST=3000`, `TITLE_AFFINITY=free`, `LOD_SCALE=0.5`, `KEEP_PER_LIST=1`, `TITLE_PRIORITY_MAX=0`. F1 / `victory-settings.txt` / `--set` / env vars always override.
+
+**4. Ported fixes & Project Luna Neon F3 HUD:**
+- **Project Luna Neon F3 HUD (`crates/victory-gpu/src/host/panel.rs`):** hot-pink → violet → cyan top gradient bar, midnight-slate box with section dividers, two-column color-coded metrics (including `SUBMIT`, `LOD SCALE`, `GAME RAM WS/PRIVATE`, `VRAM`, `SHARED`), CPUID/DXGI hardware specs, and 4 color-coded filled-area sparkline graphs (`FPS/60`, `CPU`, `RAM/PC`, `VRAM`).
+- **Ported from VIctory-SandBar:** automatic working-set floor (`keep_ram_auto`, `b0997d1`; disabled in `Luna-16GB.exe` so it does not fight the 16 GB cap), and `XMemMapPhysicalPages` address-space overflow guard (`f8a6f1e`).
+- **Ported from Darner:** bounded indoor particle/dust light (`VICTORY_AMBIENT_ALPHA=1`, PR #94), stale pipeline library translator check (`VICTORY_LIBRARY_KEEP_OLD=1` to keep old, PR #188), and chunked preload saves (`VICTORY_PRELOAD_SAVE_EVERY=<s>`, PR #147).
+- **Source patch:** `patches/luna-2026-12-04-keep-autotune-hud.patch`.
 
 ## 2026-12-03 (afternoon): the refresh, measured and one change tried
 

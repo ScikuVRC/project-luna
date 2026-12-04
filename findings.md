@@ -2,16 +2,18 @@
 
 The short version of [progress.md](progress.md). Numbers are from the test machine (Ryzen 7 5800X3D, RTX 5080, 32 GB) on the 140 s walk route, unless a line says otherwise.
 
-## Where things stand (2026-12-03)
+## Where things stand (2026-12-04)
 
-| Profile | fps | Median frame | p95 / p99 | Swings over 8 ms | CPU busy / GPU busy per frame |
+| Profile | fps | Median | Min / Max | Submit thread | GPU busy |
 | --- | --- | --- | --- | --- | --- |
-| Series S, native (heavier save) | 23.4 | 43.5 ms | 58.7 / 71.6 ms | 28% | 43.7 / 24.4 ms |
-| Series X 1440p, native (same save) | 21.1 | 48.6 ms | 73.1 / 89.3 ms | 58% | 48.7 / 33.0 ms |
+| Series S, native (heavier save, 2026-12-03) | 23.8 | 43.5 ms | — | ~34 ms | 24.4 ms |
+| Series X 1440p, native (same save, baseline) | 21.7 | 21.9 fps | 11.4 / 27.3 | 39.6 ms | 36.6 ms |
+| **Series X 1440p, native (`Luna.exe` 2026-12-04)** | **24.4** | **24.4 fps** | **17.3 / 29.7** | **34.1 ms** | **34.0 ms** |
 
 - On the lighter save (outdoors, boat), Series S native reached 32.5-33.2 fps, with 77-87% of seconds at 30 or more. The heavier save starts indoors and costs about 8 fps.
-- **The CPU is the limit.** The GPU waits 15-20 ms every frame.
-- **On Series X the GPU is right at the limit too** (33 ms for a 33.3 ms budget), and frame swings double because the two limits are close.
+- **2026-12-04 breakthrough (+2.66 fps / +12.3% on Series X 1440p native):** combining per-recording `HostHeap::keep_ref` deduplication (`VICTORY_KEEP_PER_LIST=1`, cutting list-threads CPU by ~8.6–13.3 ms/frame) with Darner's title thread priority cap (`VICTORY_TITLE_PRIORITY_MAX=0`, stopping spinning `HIGHEST` job threads from preempting `victory-submit`) lifted average FPS from **21.7 → 24.4**, min FPS from **11.4–13.4 → 17.3**, and cut submit time from **39.6 → 34.1 ms**.
+- **Auto-Tune is now built into `Luna.exe`:** detects CPU threads, physical RAM, and DXGI GPU VRAM at startup so 8 GB, 12 GB, and 16+ GB cards get the right defaults automatically (`VICTORY_AUTO_TUNE=0` disables it).
+- **The CPU is still the primary limit**, though on Series X 1440p the GPU (~34 ms) sits right beside it.
 
 ## Where the frame time goes
 
@@ -28,6 +30,8 @@ The short version of [progress.md](progress.md). Numbers are from the test machi
 
 | Change | Effect |
 | --- | --- |
+| `VICTORY_KEEP_PER_LIST=1` (per-recording `HostHeap::keep_ref` deduplication) | -8.6 ms/frame list-threads CPU, +0.65 fps |
+| `VICTORY_TITLE_PRIORITY_MAX=0` (cap spinning title job threads; Darner #199) | **+2.18 fps** alone, **+2.66 fps (+12.3%)** combined with `KEEP_PER_LIST=1` (submit 39.6 → 34.1 ms, min 11.4 → 17.3 fps) |
 | A reserved core for the submitting thread (`VICTORY_SUBMIT_CORE=1`) | +1-2 fps |
 | Thread tuning (`THIN_THREADS=5`, `WIDE_THREADS=2`, `LAND_SKIP=1`, `HELPER_PRIORITY=2`) | +11% with ray tracing on |
 | `VICTORY_SUBMIT_CORE_ALONE=0` | frame swings cut from about 60% to about 30% |

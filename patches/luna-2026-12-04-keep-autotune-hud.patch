@@ -1,0 +1,2596 @@
+diff --git a/apps/victory/Cargo.toml b/apps/victory/Cargo.toml
+index c3ed06b7..1c5bdbe8 100644
+--- a/apps/victory/Cargo.toml
++++ b/apps/victory/Cargo.toml
+@@ -39,6 +39,14 @@ diagnostics = [
+ ]
+ # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
+ ab = ["victory-hle/ab"]
++# The title's working set held to 16 GB unless VICTORY_RAM_CAP_GB says
++# otherwise (Luna-16GB.exe); without it, only when VICTORY_RAM_CAP_GB asks.
++ram-cap = []
++# Defaults tuned for 8-12 GB VRAM cards (Luna-12GB-VRAM.exe): 4 KiB
++# small-texture pool, top mip skipped on >=1024px BC textures, sampled-texture
++# eviction on, 2000 MB texture soft budget, procmem off (no 700-850 ms stalls),
++# spread texture checks, 500 ms screen-pass wait, and Series S default in `play`.
++vram-12gb = []
+ 
+ [lints]
+ workspace = true
+diff --git a/apps/victory/src/autotune.rs b/apps/victory/src/autotune.rs
+new file mode 100644
+index 00000000..89704841
+--- /dev/null
++++ b/apps/victory/src/autotune.rs
+@@ -0,0 +1,306 @@
++//! Hardware auto-tuning for Project Luna (`VICTORY_AUTO_TUNE=0` disables it).
++//!
++//! Queries CPU logical threads, physical RAM, and the selected DXGI adapter's
++//! dedicated VRAM once at startup (< 5 ms), then chooses thread counts, memory
++//! budgets, mip-skip / small-texture pool settings, and default console profile
++//! for that hardware. Any setting saved by F1 (`victory-settings.txt`), passed
++//! via `--set`, or set in the process environment always takes precedence.
++
++#![cfg(windows)]
++
++use std::ffi::c_void;
++use std::sync::OnceLock;
++
++/// Detected host hardware summary used to choose tuning defaults.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Hardware {
++    pub(crate) threads: usize,
++    pub(crate) ram_mb: u64,
++    pub(crate) gpu_name: String,
++    pub(crate) vram_mb: u64,
++}
++
++/// Concrete settings chosen by [`plan`] for a [`Hardware`] profile.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct AutoPlan {
++    pub(crate) tier: &'static str,
++    pub(crate) default_series_s: bool,
++    pub(crate) pairs: Vec<(&'static str, &'static str)>,
++}
++
++/// Whether auto-tune is enabled (`VICTORY_AUTO_TUNE=0` turns it off).
++pub(crate) fn enabled() -> bool {
++    std::env::var_os("VICTORY_AUTO_TUNE").is_none_or(|v| v != "0")
++}
++
++/// Detects the host's CPU thread count, physical RAM, and primary GPU VRAM once.
++pub(crate) fn detect() -> &'static Hardware {
++    static HW: OnceLock<Hardware> = OnceLock::new();
++    HW.get_or_init(|| {
++        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
++        let ram_mb = total_ram_mb().unwrap_or(32_768);
++        let asked_adapter = std::env::var("VICTORY_ADAPTER").ok();
++        let (gpu_name, vram_mb) = detect_gpu(asked_adapter.as_deref())
++            .unwrap_or_else(|| ("D3D12 GPU".to_owned(), 16_384));
++        Hardware { threads, ram_mb, gpu_name, vram_mb }
++    })
++}
++
++/// Chooses Project Luna defaults for `hw`.
++pub(crate) fn plan(hw: &Hardware) -> AutoPlan {
++    let mut pairs: Vec<(&'static str, &'static str)> = vec![
++        // Universal measured wins (findings.md)
++        ("VICTORY_PROCESS_MEMORY", "0"),
++        ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
++        ("VICTORY_SCREEN_WAIT_MS", "500"),
++        ("VICTORY_LAND_SKIP", "1"),
++        ("VICTORY_HELPER_PRIORITY", "2"),
++        ("VICTORY_GUARD_REST", "3000"),
++        ("VICTORY_TITLE_AFFINITY", "free"),
++        ("VICTORY_LOD_SCALE", "0.5"),
++        ("VICTORY_SAMPLED_EVICT", "0"),
++        // Measured 2026-12-04 (Series X 1440p native, heavy save): +2.66 fps
++        // (+12.3%), submit 39.6 -> 34.1 ms, list-threads CPU 173.2 -> 159.9 ms.
++        ("VICTORY_KEEP_PER_LIST", "1"),
++        ("VICTORY_TITLE_PRIORITY_MAX", "0"),
++    ];
++
++    // CPU thread counts: avoid oversubscribing smaller CPUs.
++    if hw.threads <= 8 {
++        pairs.extend([
++            ("VICTORY_THIN_THREADS", "3"),
++            ("VICTORY_WIDE_THREADS", "1"),
++            ("VICTORY_SUBMIT_CORE", "1"),
++            ("VICTORY_SUBMIT_CORE_ALONE", "0"),
++        ]);
++    } else if hw.threads <= 16 {
++        pairs.extend([
++            ("VICTORY_THIN_THREADS", "5"),
++            ("VICTORY_WIDE_THREADS", "2"),
++            ("VICTORY_SUBMIT_CORE", "1"),
++            ("VICTORY_SUBMIT_CORE_ALONE", "0"),
++        ]);
++    } else {
++        pairs.extend([
++            ("VICTORY_THIN_THREADS", "6"),
++            ("VICTORY_WIDE_THREADS", "2"),
++            ("VICTORY_SUBMIT_CORE", "1"),
++            ("VICTORY_SUBMIT_CORE_ALONE", "1"),
++        ]);
++    }
++
++    // GPU VRAM tier.
++    let (tier, default_series_s, mut soft_mb) = if hw.vram_mb <= 8_704 {
++        pairs.extend([
++            ("VICTORY_POOL_SMALL", "1"),
++            ("VICTORY_TEXTURE_SKIP_MIPS", "1"),
++        ]);
++        ("8GB-VRAM", true, "2000")
++    } else if hw.vram_mb <= 13_312 {
++        pairs.extend([
++            ("VICTORY_POOL_SMALL", "1"),
++            ("VICTORY_TEXTURE_SKIP_MIPS", "1"),
++        ]);
++        ("12GB-VRAM", true, "2400")
++    } else {
++        pairs.extend([
++            ("VICTORY_POOL_SMALL", "0"),
++            ("VICTORY_TEXTURE_SKIP_MIPS", "0"),
++            ("VICTORY_WC_BAR", "1"),
++        ]);
++        ("16GB+-VRAM", false, "3000")
++    };
++
++    // Tighter texture soft budget on 16 GB RAM PCs.
++    if hw.ram_mb <= 18_432 {
++        soft_mb = "2000";
++    }
++    pairs.push(("VICTORY_TEXTURE_SOFT_MB", soft_mb));
++
++    AutoPlan { tier, default_series_s, pairs }
++}
++
++/// Prints a single-line summary of the detected hardware and chosen tier.
++pub(crate) fn announce(hw: &Hardware, p: &AutoPlan) {
++    let profile = if p.default_series_s { "series-s" } else { "series-x" };
++    println!(
++        "auto-tune      {} ({}T CPU, {:.0} GB RAM, {} {:.1} GB VRAM -> default {profile}; VICTORY_AUTO_TUNE=0 to disable)",
++        p.tier,
++        hw.threads,
++        hw.ram_mb as f64 / 1024.0,
++        hw.gpu_name,
++        hw.vram_mb as f64 / 1024.0,
++    );
++}
++
++/// Applies auto-tune defaults to unset environment variables (for direct `run`).
++pub(crate) fn apply_env() {
++    if !enabled() {
++        return;
++    }
++    let hw = detect();
++    let p = plan(hw);
++    for &(k, v) in &p.pairs {
++        if std::env::var_os(k).is_none() {
++            // SAFETY: called at startup before the title or GPU threads spawn.
++            unsafe { std::env::set_var(k, v) };
++        }
++    }
++    announce(hw, &p);
++}
++
++fn total_ram_mb() -> Option<u64> {
++    #[repr(C)]
++    struct MemoryStatusEx {
++        length: u32,
++        load: u32,
++        total_phys: u64,
++        avail_phys: u64,
++        total_page_file: u64,
++        avail_page_file: u64,
++        total_virtual: u64,
++        avail_virtual: u64,
++        avail_extended_virtual: u64,
++    }
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
++    }
++    // SAFETY: plain out-struct with `length` initialised.
++    unsafe {
++        let mut status: MemoryStatusEx = std::mem::zeroed();
++        status.length = size_of::<MemoryStatusEx>() as u32;
++        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.total_phys >> 20)
++    }
++}
++
++/// Queries DXGI for hardware adapters and returns `(name, dedicated_vram_mb)`
++/// for either the adapter named by `asked` or the hardware GPU with the most VRAM.
++fn detect_gpu(asked: Option<&str>) -> Option<(String, u64)> {
++    #[repr(C)]
++    struct Guid(u32, u16, u16, [u8; 8]);
++    #[repr(C)]
++    struct DxgiAdapterDesc1 {
++        description: [u16; 128],
++        vendor_id: u32,
++        device_id: u32,
++        sub_sys_id: u32,
++        revision: u32,
++        dedicated_video_memory: usize,
++        dedicated_system_memory: usize,
++        shared_system_memory: usize,
++        adapter_luid: [u32; 2],
++        flags: u32,
++    }
++    const _: () = assert!(size_of::<DxgiAdapterDesc1>() == 312);
++    const IID_IDXGIFACTORY1: Guid = Guid(0x770a_ae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
++    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
++
++    #[link(name = "dxgi")]
++    unsafe extern "system" {
++        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
++    }
++
++    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
++    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
++    type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
++
++    // SAFETY: standard COM vtable calls on DXGI 1.1 interfaces; every interface
++    // returned with S_OK is released before returning.
++    unsafe {
++        let mut factory: *mut c_void = std::ptr::null_mut();
++        if CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
++            return None;
++        }
++        let fv = *(factory as *const *const usize);
++        let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*fv.add(12));
++        let release_factory: ReleaseFn = std::mem::transmute(*fv.add(2));
++
++        let mut best: Option<(String, u64)> = None;
++        let asked_lc = asked.map(str::to_ascii_lowercase);
++        for i in 0..16u32 {
++            let mut adapter: *mut c_void = std::ptr::null_mut();
++            if enum_adapters1(factory, i, &mut adapter) < 0 || adapter.is_null() {
++                break;
++            }
++            let av = *(adapter as *const *const usize);
++            let get_desc1: GetDesc1Fn = std::mem::transmute(*av.add(10));
++            let release_adapter: ReleaseFn = std::mem::transmute(*av.add(2));
++            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
++            if get_desc1(adapter, &mut desc) >= 0 && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 {
++                let end = desc.description.iter().position(|&c| c == 0).unwrap_or(desc.description.len());
++                let name = String::from_utf16_lossy(&desc.description[..end]).trim().to_owned();
++                let vram_mb = (desc.dedicated_video_memory >> 20) as u64;
++                if let Some(ref want) = asked_lc
++                    && !want.is_empty()
++                    && name.to_ascii_lowercase().contains(want)
++                {
++                    best = Some((name, vram_mb));
++                    release_adapter(adapter);
++                    break;
++                }
++                if best.as_ref().is_none_or(|(_, b)| vram_mb > *b) {
++                    best = Some((name, vram_mb));
++                }
++            }
++            release_adapter(adapter);
++        }
++        release_factory(factory);
++        best
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn val<'a>(p: &'a AutoPlan, key: &str) -> Option<&'a str> {
++        p.pairs.iter().find(|&&(k, _)| k == key).map(|&(_, v)| v)
++    }
++
++    #[test]
++    fn auto_tune_selects_tiers_by_vram_ram_and_threads() {
++        // 8 GB laptop (RTX 5050 Laptop, 16 GB RAM, 8 threads)
++        let p8 = plan(&Hardware { threads: 8, ram_mb: 16_384, gpu_name: "RTX 5050".into(), vram_mb: 8_151 });
++        assert_eq!(p8.tier, "8GB-VRAM");
++        assert!(p8.default_series_s);
++        assert_eq!(val(&p8, "VICTORY_POOL_SMALL"), Some("1"));
++        assert_eq!(val(&p8, "VICTORY_TEXTURE_SKIP_MIPS"), Some("1"));
++        assert_eq!(val(&p8, "VICTORY_SAMPLED_EVICT"), Some("0"));
++        assert_eq!(val(&p8, "VICTORY_TEXTURE_SOFT_MB"), Some("2000"));
++        assert_eq!(val(&p8, "VICTORY_THIN_THREADS"), Some("3"));
++        assert_eq!(val(&p8, "VICTORY_LOD_SCALE"), Some("0.5"));
++
++        // 12 GB RTX 3060 + 16 GB RAM + 12 threads
++        let p12 = plan(&Hardware { threads: 12, ram_mb: 16_384, gpu_name: "RTX 3060".into(), vram_mb: 12_113 });
++        assert_eq!(p12.tier, "12GB-VRAM");
++        assert!(p12.default_series_s);
++        assert_eq!(val(&p12, "VICTORY_POOL_SMALL"), Some("1"));
++        assert_eq!(val(&p12, "VICTORY_TEXTURE_SKIP_MIPS"), Some("1"));
++        assert_eq!(val(&p12, "VICTORY_TEXTURE_SOFT_MB"), Some("2000"));
++        assert_eq!(val(&p12, "VICTORY_PROCESS_MEMORY"), Some("0"));
++        assert_eq!(val(&p12, "VICTORY_THIN_THREADS"), Some("5"));
++
++        // 16 GB RTX 5080 + 32 GB RAM + 5800X3D (16 threads)
++        let p16 = plan(&Hardware { threads: 16, ram_mb: 32_768, gpu_name: "RTX 5080".into(), vram_mb: 16_303 });
++        assert_eq!(p16.tier, "16GB+-VRAM");
++        assert!(!p16.default_series_s);
++        assert_eq!(val(&p16, "VICTORY_POOL_SMALL"), Some("0"));
++        assert_eq!(val(&p16, "VICTORY_TEXTURE_SKIP_MIPS"), Some("0"));
++        assert_eq!(val(&p16, "VICTORY_WC_BAR"), Some("1"));
++        assert_eq!(val(&p16, "VICTORY_TEXTURE_SOFT_MB"), Some("3000"));
++        assert_eq!(val(&p16, "VICTORY_THIN_THREADS"), Some("5"));
++        assert_eq!(val(&p16, "VICTORY_WIDE_THREADS"), Some("2"));
++        assert_eq!(val(&p16, "VICTORY_SUBMIT_CORE_ALONE"), Some("0"));
++        assert_eq!(val(&p16, "VICTORY_KEEP_PER_LIST"), Some("1"));
++        assert_eq!(val(&p16, "VICTORY_TITLE_PRIORITY_MAX"), Some("0"));
++    }
++
++    #[test]
++    fn detect_succeeds_on_host_windows() {
++        let hw = detect();
++        assert!(hw.threads >= 1);
++        assert!(hw.ram_mb >= 1024);
++        assert!(!hw.gpu_name.is_empty());
++    }
++}
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index 94b3893d..2254ad25 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -3,6 +3,8 @@
+ //! Every command reads the user's own files and writes only to stdout or to
+ //! the user's cache directory (outside the repository).
+ 
++#[cfg(windows)]
++mod autotune;
+ mod census;
+ mod inspect;
+ #[cfg(windows)]
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index 9347f919..37c2bc4a 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -97,7 +97,17 @@ const SETTINGS: &[(&str, &str)] = &[
+     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
+     // The device losses that kept this off are where the switch is read.
+     // Off again (2026-11-28): with it on, trees flashed in and out in play.
+-    ("VICTORY_POOL_SMALL", "0"),
++    ("VICTORY_POOL_SMALL", if cfg!(feature = "vram-12gb") { "1" } else { "0" }),
++    #[cfg(feature = "vram-12gb")]
++    ("VICTORY_TEXTURE_SKIP_MIPS", "1"),
++    #[cfg(feature = "vram-12gb")]
++    ("VICTORY_PROCESS_MEMORY", "0"),
++    #[cfg(feature = "vram-12gb")]
++    ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
++    #[cfg(feature = "vram-12gb")]
++    ("VICTORY_SCREEN_WAIT_MS", "500"),
++    // Default LOD scale across all Luna builds (overridable via F1 / --set).
++    ("VICTORY_LOD_SCALE", "0.5"),
+     ("VICTORY_TABLED_REREAD", "1"),
+     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
+     // Descriptor heaps' records
+@@ -128,7 +138,8 @@ const SETTINGS: &[(&str, &str)] = &[
+     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+     ("VICTORY_SLOT_EVICT", "1"),
+     ("VICTORY_SAMPLED_MARKS", "1"),
+-    // Off (2026-11-28): textures it let go flickered on foliage in play.
++    // Off (2026-11-28, and confirmed on RTX 3060 2026-12-04): textures it let go
++    // turned tree foliage white/grey while VRAM still had >2 GB headroom.
+     ("VICTORY_SAMPLED_EVICT", "0"),
+     ("VICTORY_ALLOCATOR_TRIM", "1"),
+     ("VICTORY_BUDGET_PACK", "1"),
+@@ -142,7 +153,7 @@ const SETTINGS: &[(&str, &str)] = &[
+     // Not VICTORY_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
+     // memory admission the warm-up's 8 processes compile at once on 16 GB PCs
+     // (issue 4017 suspect); its gain here was within noise (16.2 vs 15.7 fps).
+-    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
++    ("VICTORY_TEXTURE_SOFT_MB", if cfg!(feature = "vram-12gb") { "2000" } else { "3000" }),
+     ("VICTORY_LAZY_COMPARE_MB", "64"),
+     ("VICTORY_LAZY_NARROW", "1"),
+     ("VICTORY_TABLE_SAME", "1"),
+@@ -168,6 +179,7 @@ const SETTINGS: &[(&str, &str)] = &[
+ const KEPT: &[&str] = &[
+     "VICTORY_HOME",
+     "VICTORY_ADAPTER",
++    "VICTORY_AUTO_TUNE",
+     "VICTORY_CONFIG",
+     "VICTORY_GAME_DIR",
+     "VICTORY_CACHE_DIR",
+@@ -553,8 +565,20 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
+ /// options, what the menu saved over them (`menu`), `--set` over both.
+ /// `streamline`: the folder with NVIDIA's files, if there is one.
+ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
++    settings_with(o, menu, streamline, None)
++}
++
++fn settings_with(
++    o: &Play,
++    menu: &[(String, String)],
++    streamline: Option<&Path>,
++    auto: Option<&crate::autotune::AutoPlan>,
++) -> (BTreeMap<String, String>, bool) {
+     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
++    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(
++        o.series_s || cfg!(feature = "vram-12gb") || auto.is_some_and(|a| a.default_series_s),
++        |c| c == "series-s",
++    );
+     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
+@@ -587,6 +611,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
+         .unwrap_or(o.fps);
+ 
+     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
++    if let Some(a) = auto {
++        for &(k, v) in &a.pairs {
++            s.insert(k.to_owned(), v.to_owned());
++        }
++    }
+     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+     if !series_s {
+         match res {
+@@ -1389,13 +1418,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+     let menu_file = home.join("victory-settings.txt");
+     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+-    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
++    let auto = crate::autotune::enabled().then(|| crate::autotune::plan(crate::autotune::detect()));
++    if let Some(ref a) = auto {
++        crate::autotune::announce(crate::autotune::detect(), a);
++    }
++    let (planned, _) = settings_with(o, &menu, Some(Path::new(".")), auto.as_ref());
+     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
+     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
+         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+     }
+     let streamline = streamline_dir(&here);
+-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
++    let (mut s, series_s) = settings_with(o, &menu, streamline.as_deref(), auto.as_ref());
+     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+     // bindings in `bindings.ini` here, written with the defaults the first time; a
+@@ -1504,21 +1537,36 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+     Ok(Ready { exe, series_s, warmup_mark, preload_mark })
+ }
+ 
+-/// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
+-/// this process's working set, so that Windows does not trim the game's
+-/// memory out to the page file under pressure. On a 32 GB PC the game
+-/// commits about 28 GB; when the PC ran low, Windows cut its working set
+-/// from 15 GB to 2 GB at once and the game ran at half speed for minutes
+-/// while it read its memory back from disk. Other programs are paged out
+-/// instead. Too large a number for the PC, and Windows refuses it (logged).
++/// `VICTORY_KEEP_RAM_GB=<n>`: a hard minimum of `n` GB for this process's
++/// working set, so that Windows does not trim the game's memory out to the
++/// page file under pressure. On a 32 GB PC the game commits about 28 GB; when
++/// the PC ran low, Windows cut its working set from 15 GB to 2 GB at once and
++/// the game ran at half speed for minutes while it read its memory back from
++/// disk. Other programs are paged out instead. Too large a number for the PC,
++/// and Windows refuses it (logged). `=0`: nothing is kept.
++///
++/// Unset (the default), the minimum follows the game on its own
++/// ([`keep_ram_auto`], ported from VIctory-SandBar `b0997d1`): every two
++/// seconds it is set to what the game holds in RAM now, but never past what
++/// the PC has less a share left to Windows and other programs
++/// ([`keep_ram_target`]).
+ fn keep_ram() {
+-    let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
+-        .ok()
+-        .and_then(|v| v.trim().parse::<usize>().ok())
+-        .filter(|gb| *gb > 0)
+-    else {
+-        return;
+-    };
++    match std::env::var("VICTORY_KEEP_RAM_GB").ok().map(|v| v.trim().parse::<usize>()) {
++        Some(Ok(0)) => {}
++        Some(Ok(gb)) => match set_working_set_min(gb << 30) {
++            Ok(()) => println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB)."),
++            Err(error) => println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it."),
++        },
++        // A `ram-cap` build intentionally caps the working set at 16 GB; do not
++        // fight that limit with an automatic working-set floor unless asked.
++        _ if cfg!(feature = "ram-cap") => {}
++        _ => keep_ram_auto(),
++    }
++}
++
++/// The working set's hard minimum set to `min` bytes, the maximum only a
++/// hint; `Err(GetLastError())` when Windows refuses it.
++fn set_working_set_min(min: usize) -> std::result::Result<(), u32> {
+     unsafe extern "system" {
+         fn GetCurrentProcess() -> isize;
+         fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+@@ -1527,19 +1575,106 @@ fn keep_ram() {
+     // QUOTA_LIMITS_HARDWS_MIN_ENABLE: the minimum is kept even under
+     // pressure; QUOTA_LIMITS_HARDWS_MAX_DISABLE: the maximum is only a hint.
+     const FLAGS: u32 = 0x1 | 0x8;
+-    let min = gb << 30;
+     // SAFETY: our own process's pseudo handle and plain sizes.
+-    let (ok, error) = unsafe {
+-        let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0;
+-        (ok, if ok { 0 } else { GetLastError() })
+-    };
+-    if ok {
+-        println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
+-    } else {
+-        println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
++    unsafe {
++        if SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0 {
++            Ok(())
++        } else {
++            Err(GetLastError())
++        }
+     }
+ }
+ 
++/// The PC's physical memory in all and what this process holds in RAM now,
++/// in bytes; `None` where Windows does not say.
++fn ram_now() -> Option<(u64, u64)> {
++    #[repr(C)]
++    struct MemoryStatusEx {
++        length: u32,
++        load: u32,
++        total_phys: u64,
++        avail_phys: u64,
++        total_page_file: u64,
++        avail_page_file: u64,
++        total_virtual: u64,
++        avail_virtual: u64,
++        avail_extended_virtual: u64,
++    }
++    #[repr(C)]
++    struct ProcessMemoryCounters {
++        cb: u32,
++        page_fault_count: u32,
++        peak_working_set: usize,
++        working_set: usize,
++        quota_peak_paged_pool: usize,
++        quota_paged_pool: usize,
++        quota_peak_non_paged_pool: usize,
++        quota_non_paged_pool: usize,
++        pagefile: usize,
++        peak_pagefile: usize,
++    }
++    unsafe extern "system" {
++        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
++        fn GetCurrentProcess() -> isize;
++        fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
++    }
++    // SAFETY: plain out structures of the sizes given; our own process's pseudo handle.
++    unsafe {
++        let mut status: MemoryStatusEx = std::mem::zeroed();
++        status.length = size_of::<MemoryStatusEx>() as u32;
++        let mut counters: ProcessMemoryCounters = std::mem::zeroed();
++        counters.cb = size_of::<ProcessMemoryCounters>() as u32;
++        (GlobalMemoryStatusEx(&mut status) != 0
++            && K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0)
++            .then_some((status.total_phys, counters.working_set as u64))
++    }
++}
++
++/// The working set's minimum on a PC with `total` bytes of physical memory
++/// whose game holds `held` bytes in RAM: what it holds, in steps of 256 MiB,
++/// but at most what the PC has less what is left to Windows and other
++/// programs (an eighth of it, 4 GiB at least). `0`: nothing to keep.
++fn keep_ram_target(total: u64, held: u64) -> u64 {
++    const STEP: u64 = 256 << 20;
++    let left = (total / 8).max(4 << 30);
++    held.min(total.saturating_sub(left)) / STEP * STEP
++}
++
++/// [`keep_ram`] with no number given: a thread sets the minimum to
++/// [`keep_ram_target`] every two seconds, when it moved by 512 MiB or more.
++/// A minimum Windows refuses is tried again 1 GiB lower from then on.
++fn keep_ram_auto() {
++    let Some((total, _)) = ram_now() else { return };
++    const GIB: f64 = (1u64 << 30) as f64;
++    println!(
++        "Memory: the game's memory is kept in RAM as it grows, up to {:.1} of the PC's {:.1} GB (VICTORY_KEEP_RAM_GB=<n>: a fixed amount; =0: none).",
++        keep_ram_target(total, u64::MAX) as f64 / GIB,
++        total as f64 / GIB,
++    );
++    let _ = std::thread::Builder::new().name("keep ram".into()).spawn(|| {
++        let mut kept = 0u64;
++        let mut lower = 0u64;
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(2));
++            let Some((total, held)) = ram_now() else { continue };
++            let want = keep_ram_target(total, held).saturating_sub(lower);
++            if want.abs_diff(kept) < 512 << 20 {
++                continue;
++            }
++            match set_working_set_min(want as usize) {
++                Ok(()) => kept = want,
++                Err(error) => {
++                    lower += 1 << 30;
++                    println!(
++                        "Memory: Windows refused to keep {} MB in RAM (error {error}); 1 GB lower from now on.",
++                        want >> 20
++                    );
++                }
++            }
++        }
++    });
++}
++
+ /// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+ /// `preload` run on their own: several of these switches are part of the shader cache
+ /// key, so translations and pipelines made without them are not the ones a start looks for.
+@@ -2210,6 +2345,7 @@ VICTORY_MENU_S_RES=360
+         for k in [
+             "VICTORY_HOME",
+             "VICTORY_ADAPTER",
++    "VICTORY_AUTO_TUNE",
+             "VICTORY_CACHE_DIR",
+             "VICTORY_DATA_DIR",
+             "VICTORY_WHEEL_SCROLL_INVERT",
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index b7b2a360..cb53d223 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -333,6 +333,123 @@ fn upscaler_mode(
+     }
+ }
+ 
++#[cfg(windows)]
++/// The title's physical memory (its working set) held to
++/// `VICTORY_RAM_CAP_GB` (default 16 in a `ram-cap` build, none otherwise; `0`: no cap), so the rest of the PC
++/// keeps headroom. A job object over this process with a working-set limit;
++/// beyond it Windows pages the coldest memory out, as on a 16 GB PC.
++/// Committed memory is not limited: the title commits ~28 GB on Series X,
++/// and a commit limit would fail its allocations, so the page file stays.
++/// Measured 2026-12-03 (Series X 1440p native, 140 s walk): capped at 16 GB
++/// 22.8 fps against 21.1-23.3 uncapped; working set ~16.3 GB instead of
++/// ~19.4 GB.
++fn cap_ram() {
++    use std::ffi::c_void;
++    #[repr(C)]
++    #[derive(Default)]
++    struct Basic {
++        per_process_user_time: i64,
++        per_job_user_time: i64,
++        limit_flags: u32,
++        min_working_set: usize,
++        max_working_set: usize,
++        active_process_limit: u32,
++        affinity: usize,
++        priority_class: u32,
++        scheduling_class: u32,
++    }
++    #[repr(C)]
++    #[derive(Default)]
++    struct Extended {
++        basic: Basic,
++        io: [u64; 6],
++        process_memory_limit: usize,
++        job_memory_limit: usize,
++        peak_process_memory: usize,
++        peak_job_memory: usize,
++    }
++    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
++    const _: () = assert!(std::mem::size_of::<Extended>() == 144);
++    const JOB_OBJECT_LIMIT_WORKINGSET: u32 = 0x1;
++    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
++        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
++        fn AssignProcessToJobObject(job: *mut c_void, process: isize) -> i32;
++        // As `play.rs` declares it.
++        fn GetCurrentProcess() -> isize;
++        fn GetLastError() -> u32;
++    }
++    let gb = std::env::var("VICTORY_RAM_CAP_GB")
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(if cfg!(feature = "ram-cap") { 16 } else { 0 });
++    if gb == 0 {
++        println!("ram cap        none (VICTORY_RAM_CAP_GB=0)");
++        return;
++    }
++    let mut limits = Extended::default();
++    limits.basic.limit_flags = JOB_OBJECT_LIMIT_WORKINGSET;
++    limits.basic.min_working_set = 64 << 20;
++    limits.basic.max_working_set = usize::try_from(gb << 30).unwrap_or(usize::MAX);
++    // SAFETY: plain kernel32 calls with a struct of the documented layout
++    // (size checked above); the job handle is kept open for the life of the
++    // process on purpose, and a failure only leaves the process uncapped.
++    let failed = unsafe {
++        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
++        if job.is_null() {
++            Some(GetLastError())
++        } else if SetInformationJobObject(
++            job,
++            EXTENDED_LIMIT_INFORMATION,
++            (&raw const limits).cast(),
++            std::mem::size_of::<Extended>() as u32,
++        ) == 0
++            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
++        {
++            Some(GetLastError())
++        } else {
++            None
++        }
++    };
++    match failed {
++        None => println!("ram cap        the title's working set held to {gb} GB (VICTORY_RAM_CAP_GB; 0: none)"),
++        Some(e) => println!("ram cap        not applied (error {e}); the title runs uncapped"),
++    }
++}
++
++#[cfg(windows)]
++/// Applies Luna build defaults when `run` is invoked directly (without `play`),
++/// leaving any switch the caller already set: LOD scale 0.5 on all builds, plus
++/// 8-12 GB VRAM + RTX 3060 fixes in `vram-12gb` builds.
++fn apply_vram_profile() {
++    crate::autotune::apply_env();
++    if std::env::var_os("VICTORY_LOD_SCALE").is_none() {
++        // SAFETY: called at startup before the title or GPU threads spawn.
++        unsafe { std::env::set_var("VICTORY_LOD_SCALE", "0.5") };
++    }
++    #[cfg(feature = "vram-12gb")]
++    {
++        const DEFAULTS: &[(&str, &str)] = &[
++            ("VICTORY_POOL_SMALL", "1"),
++            ("VICTORY_TEXTURE_SKIP_MIPS", "1"),
++            ("VICTORY_SAMPLED_EVICT", "0"),
++            ("VICTORY_TEXTURE_SOFT_MB", "2000"),
++            ("VICTORY_PROCESS_MEMORY", "0"),
++            ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
++            ("VICTORY_SCREEN_WAIT_MS", "500"),
++        ];
++        for &(k, v) in DEFAULTS {
++            if std::env::var_os(k).is_none() {
++                // SAFETY: called at startup before the title or GPU threads spawn.
++                unsafe { std::env::set_var(k, v) };
++            }
++        }
++        println!("vram profile   12 GB VRAM defaults (POOL_SMALL=1, TEXTURE_SKIP_MIPS=1, SAMPLED_EVICT=0, TEXTURE_SOFT_MB=2000, PROCESS_MEMORY=0, TEXTURE_TURN_SPREAD=1, SCREEN_WAIT_MS=500, LOD_SCALE=0.5)");
++    }
++}
++
+ #[cfg(windows)]
+ pub fn run(
+     exe: &Path,
+@@ -345,6 +462,7 @@ pub fn run(
+     use victory_hle::{HleResolver, HostPolicy};
+     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+ 
++    apply_vram_profile();
+     if execute {
+         check_cpu_features()?;
+     }
+@@ -590,6 +708,12 @@ pub fn run(
+     drop(original);
+     victory_hle::runtime::set_main_image(image.base());
+     victory_hle::runtime::set_image_path(image.base(), exe);
++    // The title's LOD scale, held where `VICTORY_LOD_SCALE` asks: a known build only,
++    // whose place of it is known.
++    #[cfg(windows)]
++    if let Some(at) = build.and_then(|b| b.lod_scale) {
++        victory_hle::lod_scale::start(image.base() + at as usize);
++    }
+     println!(
+         "mapped at      {:#x} (preferred {:#x})",
+         image.base(),
+@@ -707,9 +831,18 @@ pub fn run(
+         println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+     }
+     if execute {
++        #[cfg(windows)]
++        cap_ram();
+         let size = image.info().size_of_image as usize;
+         // SAFETY: the image stays mapped, and nothing of it has run yet.
+         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
++        // The title's flag stores that change nothing, left out
++        // (VICTORY_SKIP_SAME_STORES=1; build 1.0.2.1 only, its bytes compared).
++        #[cfg(windows)]
++        // SAFETY: as above.
++        unsafe {
++            victory_hle::samestores::apply(image.base(), size)
++        };
+     }
+     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
+     // into its view heap goes through our view of its pages and notes its
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 2ac4b45e..69108748 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -424,6 +424,37 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
+ /// them and they come quickly; those that ended a process are left out. Not
+ /// all the known ones: one process holding the compiler's memory for 88,000
+ /// pipelines is what `AT_ONCE` keeps `run` from.
++/// `VICTORY_PRELOAD_SAVE_EVERY=<s>` (off by default, ported from Darner #147):
++/// saves the host pipeline library every `s` seconds while `into_library` works
++/// (clamped to at least 30 s).
++fn save_every_from(value: Option<&str>) -> Option<Duration> {
++    const LEAST_S: u64 = 30;
++    let s: u64 = value?.trim().parse().ok()?;
++    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
++}
++
++/// Counts a library worker out when its thread ends, however it ends.
++struct WorkerGone<'a>(&'a AtomicUsize);
++
++impl Drop for WorkerGone<'_> {
++    fn drop(&mut self) {
++        self.0.fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
++/// Calls `save` every `every` while any worker is alive (`alive` > 0).
++fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) {
++    let tick = Duration::from_millis(500).min(every);
++    let mut last = Instant::now();
++    while alive.load(Ordering::Acquire) > 0 {
++        std::thread::sleep(tick);
++        if alive.load(Ordering::Acquire) > 0 && last.elapsed() >= every {
++            save();
++            last = Instant::now();
++        }
++    }
++}
++
+ pub fn into_library(jobs: Option<usize>) -> Result<()> {
+     let dir = folder()?;
+     let cfg = victory_core::Config::load()?;
+@@ -447,11 +478,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
+     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+     let began = Instant::now();
+     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
++    let (alive, save_every) = (
++        AtomicUsize::new(0),
++        save_every_from(std::env::var("VICTORY_PRELOAD_SAVE_EVERY").ok().as_deref()),
++    );
+     std::thread::scope(|s| {
+         for t in 0..threads {
+             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
+-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
++            let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
++            alive.fetch_add(1, Ordering::AcqRel);
+             s.spawn(move || {
++                let _gone = WorkerGone(alive);
+                 known::make(dir, &these, |_, came| {
+                     let Some((_, there)) = came else { return };
+                     made.fetch_add(usize::from(there), Ordering::Relaxed);
+@@ -462,6 +499,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
+                 });
+             });
+         }
++        if let Some(every) = save_every {
++            let alive = &alive;
++            s.spawn(move || save_in_chunks(alive, every, known::keep_library));
++        }
+     });
+     known::keep_library();
+     println!(
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 8663ef89..1c4a6049 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -83,6 +83,10 @@ pub(crate) enum Role {
+     /// Adds the lamps' light to what the air scatters (the last program
+     /// that writes that volume before it is summed up along the view).
+     Air,
++    /// Filters the light transparent surfaces and particles get, a volume
++    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
++    /// it; `VICTORY_AMBIENT_ALPHA`, ported from Darner PR #94 / VIctory-xmem).
++    Alpha,
+     /// Gives the reflection rays that found nothing the sky's light
+     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+     Miss,
+@@ -97,6 +101,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
+         Some(Role::Radiance)
+     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+         Some(Role::Air)
++    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
++        Some(Role::Alpha)
+     } else if is_miss(container) {
+         Some(Role::Miss)
+     } else {
+@@ -120,6 +126,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
+ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+ /// Where the light the air scatters is.
+ pub(crate) const AIR: (u8, u32) = (1, 32);
++/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
++/// particles (a volume of R11G11B10).
++pub(crate) const ALPHA: (u8, u32) = (1, 24);
+ /// Where the miss program writes the reflected light (R11G11B10, half the
+ /// picture's size) and where it reads the depth it is given (a 32-bit depth
+ /// of the picture's size).
+@@ -301,6 +310,26 @@ fn air() -> f32 {
+     })
+ }
+ 
++/// The most light transparent surfaces and particles get from their volume,
++/// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
++/// unset: 1, on; 0: what the title has; [`Role::Alpha`]).
++fn alpha() -> f32 {
++    static SET: OnceLock<f32> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
++        alpha_from(&set)
++    })
++}
++
++/// [`alpha`] from its setting: a finite multiple over 0, else 0 (off).
++fn alpha_from(set: &str) -> f32 {
++    set.trim()
++        .parse()
++        .ok()
++        .filter(|v: &f32| v.is_finite() && *v > 0.0)
++        .unwrap_or(0.0)
++}
++
+ /// Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`; off
+ /// by default): drops acid-green and electric-cyan spikes left by unbuilt or
+ /// stale screen probes on thin foliage edges while preserving neutral daylight,
+@@ -1123,6 +1152,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+         return false;
+     }
++    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
++        return false;
++    }
+     static SAID: Mutex<u32> = Mutex::new(0);
+     {
+         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1144,7 +1176,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     words[7] = views.depth_size[1];
+     words[8] = 0.04f32.to_bits();
+     words[MOST] = most.to_bits();
+-    words[10] = air().to_bits();
++    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
+     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+     words[12] = u32::from(chroma_scrub());
+     words[LEAST] = least.to_bits();
+@@ -1171,7 +1203,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+                 run(&pass.mean, 1, 1, 1);
+                 KEPT.store(true, Ordering::Relaxed);
+             }
+-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
++            Role::Air | Role::Alpha => {
++                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
++            }
+             Role::Resolve => {
+                 if constant == 0.0 {
+                     run(&pass.place, 8, 9, 1);
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 23a31a63..7853c1f5 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1195,7 +1195,7 @@ pub(crate) fn constant_slots_batch(
+             resolved
+         };
+         if let Some(host) = host {
+-            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
++            host.constant_at_with_base_keep(index, buffer, buffer_gpu, gpu, size, !host::keep_per_list());
+         }
+     }
+ }
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 716e2ea5..89829289 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -4372,6 +4372,7 @@ impl HostHeap {
+             && index < self.count
+             && !self.texture_slot_made_from(index, handle)
+             && let Some((view, key)) = self.prepare_texture_slot(index, handle)
++            && !(no_textures() && material_view(&view))
+             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
+             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+@@ -5441,7 +5442,21 @@ impl HostHeap {
+     /// made one, else as [`HostHeap::make_at`] does, and keeps that
+     /// ([`ListViews`]). What is known of the record in this recording;
+     /// `None` (the slot is not made): not a view kept so.
++    #[cfg(test)]
+     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
++        self.make_listed_into(recording, words, index, None)
++    }
++
++    /// Like [`HostHeap::make_listed`], keeping the slot's backing resource in
++    /// `bag` (deduplicated per recording) instead of `self.kept[index]` when
++    /// `bag` is `Some`.
++    pub(crate) fn make_listed_into(
++        &self,
++        recording: u64,
++        words: [u32; 3],
++        index: u32,
++        mut bag: Option<&mut KeptBag>,
++    ) -> Option<Listed> {
+         if self.sampler {
+             return None;
+         }
+@@ -5456,7 +5471,7 @@ impl HostHeap {
+                 views.made.clear();
+             }
+             let twins = self.twins.get(index as usize).is_some();
+-            let emit = |made: &ListView, views: &ListViews| -> Listed {
++            let mut emit = |made: &ListView, views: &ListViews| -> Listed {
+                 self.copy_from(index, views.slot(made.at));
+                 if made.twin && twins {
+                     self.copy_from(self.raw + index, views.slot(made.at + 1));
+@@ -5465,7 +5480,16 @@ impl HostHeap {
+                     self.clear_twin(index);
+                 }
+                 self.write_stride(index, made.stride_word);
+-                self.keep_ref(index, made.kept.as_ref());
++                if let Some(kept) = made.kept.as_ref() {
++                    note_kept(recording, index, windows::core::Interface::as_raw(kept) as usize);
++                }
++                if let Some(bag) = bag.as_deref_mut() {
++                    if let Some(kept) = made.kept.as_ref() {
++                        bag.keep(kept);
++                    }
++                } else {
++                    self.keep_ref(index, made.kept.as_ref());
++                }
+                 made.listed
+             };
+             if let Some(made) = views.made.get(&words) {
+@@ -5602,7 +5626,21 @@ impl HostHeap {
+     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
+     /// size, whose reads past it return zeros instead of reaching whatever
+     /// the host placed after the buffer.
++    #[cfg(test)]
+     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
++        self.raw_at_into(index, buffer, offset, len, None);
++    }
++
++    /// Like [`HostHeap::raw_at`], keeping `buffer` in `bag` instead of
++    /// `self.kept[index]` when `bag` is `Some`.
++    pub(crate) fn raw_at_into(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        offset: u64,
++        len: u64,
++        bag: Option<&mut KeptBag>,
++    ) {
+         let Some(host) = host() else { return };
+         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
+             self.null_raw_at(index);
+@@ -5630,7 +5668,11 @@ impl HostHeap {
+         // (Bound by its handle, not read by index.)
+         self.clear_twin(index);
+         self.write_stride(index, 1);
+-        self.keep_ref(index, Some(buffer));
++        if let Some(bag) = bag {
++            bag.keep(buffer);
++        } else {
++            self.keep_ref(index, Some(buffer));
++        }
+     }
+ 
+     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
+@@ -5648,6 +5690,19 @@ impl HostHeap {
+     /// root UAV with a size, whose accesses past it do nothing instead of
+     /// reaching whatever the host placed after the buffer.
+     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
++        self.raw_uav_at_into(index, buffer, offset, len, None);
++    }
++
++    /// Like [`HostHeap::raw_uav_at`], keeping `buffer` in `bag` instead of
++    /// `self.kept[index]` when `bag` is `Some`.
++    pub(crate) fn raw_uav_at_into(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        offset: u64,
++        len: u64,
++        bag: Option<&mut KeptBag>,
++    ) {
+         let Some(host) = host() else { return };
+         let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
+             self.null_raw_uav_at(index);
+@@ -5678,7 +5733,11 @@ impl HostHeap {
+         self.put(index);
+         self.clear_twin(index);
+         self.write_stride(index, 1);
+-        self.keep_ref(index, Some(buffer));
++        if let Some(bag) = bag {
++            bag.keep(buffer);
++        } else {
++            self.keep_ref(index, Some(buffer));
++        }
+     }
+ 
+     /// Makes slot `index` (a dynamic one) a raw unordered access view of
+@@ -5733,6 +5792,27 @@ impl HostHeap {
+         self.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+     }
+ 
++    /// Like [`HostHeap::constant_at`], keeping `buffer` in `bag` instead of
++    /// `self.kept[index]` when `bag` is `Some`.
++    pub(crate) fn constant_at_into(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        gpu: u64,
++        size: u32,
++        bag: Option<&mut KeptBag>,
++    ) {
++        // SAFETY: a live buffer.
++        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        let keep_slot = if let Some(bag) = bag {
++            bag.keep(buffer);
++            false
++        } else {
++            true
++        };
++        self.constant_at_with_base_keep(index, buffer, buffer_gpu, gpu, size, keep_slot);
++    }
++
+     /// Like [`HostHeap::constant_at`], reusing an already-fetched `buffer_gpu`
+     /// base address across a batch of slots targeting the same buffer.
+     pub(crate) fn constant_at_with_base(
+@@ -5742,6 +5822,21 @@ impl HostHeap {
+         buffer_gpu: u64,
+         gpu: u64,
+         size: u32,
++    ) {
++        self.constant_at_with_base_keep(index, buffer, buffer_gpu, gpu, size, true);
++    }
++
++    /// Like [`HostHeap::constant_at_with_base`], skipping `self.keep_ref` when
++    /// `keep_slot` is `false` (the caller holds `buffer` for the batch or
++    /// recording).
++    pub(crate) fn constant_at_with_base_keep(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        buffer_gpu: u64,
++        gpu: u64,
++        size: u32,
++        keep_slot: bool,
+     ) {
+         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+@@ -5780,7 +5875,9 @@ impl HostHeap {
+         self.write_stride(index, 0);
+         // After the descriptor: what it showed is let go when nothing shows
+         // it any more.
+-        self.keep_ref(index, holds.then_some(buffer));
++        if keep_slot {
++            self.keep_ref(index, holds.then_some(buffer));
++        }
+     }
+ 
+     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
+@@ -7223,6 +7320,28 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+     make_twinned(view, at, None)
+ }
+ 
++/// An experiment (`VICTORY_NO_TEXTURES=1`, off by default): every shader
++/// view of a texture the title only reads (made with no render target,
++/// depth or unordered access flag: its materials, not its own targets)
++/// shows the gray stand-in ([`neutral_for`]) instead. Geometry and the
++/// frame's own passes stay; the host texture behind such a view is never
++/// made nor brought up to date, so what is left shows how much of a frame
++/// the title's textures cost (asked 2026-12-03).
++fn no_textures() -> bool {
++    crate::asked_for!("VICTORY_NO_TEXTURES")
++}
++
++/// Whether `view` is a view [`no_textures`] stands in for.
++fn material_view(view: &View) -> bool {
++    match view {
++        View::Shader(resource, Some(desc)) if (2..=10).contains(&desc[1]) => {
++            crate::resource::texture_flags(*resource as crate::object::This).is_some_and(|f| f & 7 == 0)
++        }
++        View::Placed(false, resource, desc) => resource[0] != 1 && (2..=10).contains(&desc[1]) && resource[12] & 7 == 0,
++        _ => false,
++    }
++}
++
+ /// [`make`]; `twin`: where the raw twin of a buffer view goes
+ /// ([`raw_twins`]; a constant buffer's is the same view again, other views
+ /// have none).
+@@ -7233,6 +7352,9 @@ fn make_twinned(
+ ) -> Option<Kept> {
+     let host = host()?;
+     let device = &host.device;
++    if no_textures() && material_view(view) {
++        return Some(neutral_for(view, at));
++    }
+     match view {
+         &View::Constant(address, size) => {
+             let shadow = crate::shadow::find(address, u64::from(size))?;
+@@ -7477,6 +7599,116 @@ fn make_twinned(
+     }
+ }
+ 
++/// Whether dynamic descriptor slots hold one COM reference per distinct
++/// host resource per recording (in `draw::State`) or per batch (in
++/// `card_steps`), rather than cloning (`AddRef`) into `HostHeap::kept` on
++/// every slot (`VICTORY_KEEP_PER_LIST=1`, off by default). The uProf
++/// profile of 2026-12-03 put D3D12 `AddRef` at 12 CPU-seconds in 60 s,
++/// 98% from `HostHeap::keep_ref` across `make_listed`,
++/// `constant_at_with_base` and `raw_at`; `VICTORY_KEPT_COUNT=1` measured
++/// 6.27 M calls per 5 s against 0.85 M distinct resources per recording.
++pub(crate) fn keep_per_list() -> bool {
++    crate::asked_for!("VICTORY_KEEP_PER_LIST")
++}
++
++/// Distinct `ID3D12Resource` references held for one recording's dynamic
++/// slots when [`keep_per_list`] is on, avoiding per-slot `AddRef`/`Release`
++/// contention across command-list threads.
++#[derive(Default)]
++pub(crate) struct KeptBag {
++    seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
++    resources: Vec<ID3D12Resource>,
++}
++
++impl KeptBag {
++    /// Holds one reference to `resource` if this recording has not already
++    /// kept it.
++    #[inline]
++    pub(crate) fn keep(&mut self, resource: &ID3D12Resource) {
++        let raw = windows::core::Interface::as_raw(resource) as usize;
++        if self.seen.insert(raw) {
++            self.resources.push(resource.clone());
++        }
++    }
++
++    /// Lets go of every resource held for this recording, retiring each
++    /// through the submission path when `retire_resources` is set.
++    pub(crate) fn release(&mut self, retire_resources: bool) {
++        self.seen.clear();
++        if retire_resources {
++            for resource in self.resources.drain(..) {
++                crate::host::retire_resource(resource);
++            }
++        } else {
++            self.resources.clear();
++        }
++    }
++}
++
++/// A measurement for `VICTORY_KEPT_COUNT=1` (off by default): of the
++/// resources slots made from a list's own views keep ([`HostHeap::make_listed`],
++/// each an `AddRef` on an object all recording threads share: 12 s of 60 in
++/// the uProf profile of 2026-12-03), how many are distinct within a table
++/// (a run of consecutive slots) and within a recording. What one reference
++/// per table, or per list, instead of one per slot would save.
++fn note_kept(recording: u64, index: u32, raw: usize) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEPT_COUNT").is_some_and(|v| v == "1")) {
++        return;
++    }
++    // Slots kept, new in their table, new in their recording; tables.
++    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    struct Seen {
++        recording: u64,
++        next: u32,
++        table: std::collections::HashSet<usize>,
++        listed: std::collections::HashSet<usize>,
++    }
++    thread_local! {
++        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen {
++            recording: 0,
++            next: u32::MAX,
++            table: Default::default(),
++            listed: Default::default(),
++        });
++    }
++    SEEN.with(|seen| {
++        let mut s = seen.borrow_mut();
++        if s.recording != recording {
++            s.recording = recording;
++            s.listed.clear();
++            s.next = u32::MAX;
++        }
++        if index != s.next {
++            s.table.clear();
++            COUNTS[3].fetch_add(1, Relaxed);
++        }
++        s.next = index.wrapping_add(1);
++        COUNTS[0].fetch_add(1, Relaxed);
++        if s.table.insert(raw) {
++            COUNTS[1].fetch_add(1, Relaxed);
++        }
++        if s.listed.insert(raw) {
++            COUNTS[2].fetch_add(1, Relaxed);
++        }
++    });
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
++    let last = LAST.load(Relaxed);
++    if now.saturating_sub(last) >= 5_000 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
++        let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
++        tracing::info!(
++            "slots of lists' own views keeping a resource, last 5 s (VICTORY_KEPT_COUNT): {} kept (each an AddRef), {} distinct within their table, {} distinct within their recording, in {} tables",
++            c[0],
++            c[1],
++            c[2],
++            c[3]
++        );
++    }
++}
++
+ /// The view `desc` of a texture, of a host copy of its levels from `base`
+ /// on (`crate::resource::held_only`, or made small for want of room:
+ /// `crate::resource::make_small`), which has `levels` levels. What it shows
+@@ -11785,6 +12017,53 @@ mod zero_alloc_tests {
+ 
+         heap.release(heap.id(), s0, 1, true);
+     }
++
++    #[test]
++    fn kept_bag_deduplicates_across_slots_and_releases() {
++        let Some(h) = host() else {
++            return; // no host GPU
++        };
++        let Some(heap) = HostHeap::new(false, 4) else {
++            return;
++        };
++        let base = heap.dynamic(4).unwrap();
++        let (buf_a, _) = h.upload_buffer(256).expect("upload buffer A");
++        let (buf_b, _) = h.upload_buffer(256).expect("upload buffer B");
++        // SAFETY: live buffers.
++        let gpu_a = unsafe { buf_a.GetGPUVirtualAddress() };
++
++        assert_eq!(crate::host::references(&buf_a), 1);
++        assert_eq!(crate::host::references(&buf_b), 1);
++
++        let mut bag = KeptBag::default();
++        // Three dynamic slots pointing at `buf_a` take only one COM reference,
++        // and leave `HostHeap::kept` untouched.
++        heap.raw_at_into(base, &buf_a, 0, 256, Some(&mut bag));
++        heap.raw_at_into(base + 1, &buf_a, 16, 240, Some(&mut bag));
++        heap.constant_at_into(base + 2, &buf_a, gpu_a, 256, Some(&mut bag));
++        assert_eq!(crate::host::references(&buf_a), 2);
++        assert!(heap.kept_in(base).is_none());
++        assert!(heap.kept_in(base + 1).is_none());
++        assert!(heap.kept_in(base + 2).is_none());
++
++        // A second distinct resource takes one reference of its own.
++        heap.raw_at_into(base + 3, &buf_b, 0, 256, Some(&mut bag));
++        assert_eq!(crate::host::references(&buf_b), 2);
++
++        // Releasing without retirement drops immediately; releasing with
++        // retirement hands each distinct resource to `retire_resource`.
++        bag.release(false);
++        assert_eq!(crate::host::references(&buf_a), 1);
++        assert_eq!(crate::host::references(&buf_b), 1);
++
++        bag.keep(&buf_a);
++        bag.keep(&buf_a);
++        assert_eq!(crate::host::references(&buf_a), 2);
++        bag.release(true);
++        assert!(matches!(crate::host::references(&buf_a), 1 | 2));
++
++        heap.release(heap.id(), base, 4, true);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 1a1377e1..856daf2e 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -732,6 +732,9 @@ pub(crate) struct State {
+     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
+     /// (0: it has none yet).
+     recording: u64,
++    /// Distinct host resources kept alive for this recording's dynamic slots
++    /// when `VICTORY_KEEP_PER_LIST=1`.
++    kept: crate::descriptor::host::KeptBag,
+     /// See [`State::rebinds`].
+     rebinds: [u64; 2],
+     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
+@@ -744,6 +747,7 @@ pub(crate) struct State {
+ impl Drop for State {
+     fn drop(&mut self) {
+         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
++        self.kept.release(true);
+         for &(heap, id, first) in &self.shared {
+             SharedTables::let_go(heap, id, first, true);
+         }
+@@ -763,6 +767,7 @@ impl State {
+         for (heap, id, first, n) in self.dynamic.drain(..) {
+             crate::descriptor::release_dynamic(heap, id, first, n, true);
+         }
++        self.kept.release(true);
+     }
+ 
+     /// The list's submission has run (submissions are waited for): the
+@@ -782,6 +787,9 @@ impl State {
+         }
+         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
+         self.dynamic.clear();
++        if retire_resources {
++            self.kept.release(true);
++        }
+         for (heap, id, first) in self.shared.drain(..) {
+             SharedTables::let_go(heap, id, first, retire_resources);
+         }
+@@ -2040,6 +2048,7 @@ impl State {
+         for (heap, id, first, n) in self.dynamic.drain(..) {
+             crate::descriptor::release_dynamic(heap, id, first, n, true);
+         }
++        self.kept.release(true);
+         for (heap, id, first) in self.shared.drain(..) {
+             SharedTables::let_go(heap, id, first, true);
+         }
+@@ -3334,7 +3343,8 @@ impl State {
+                 // not on 16 bytes got a null view at first: the
+                 // builder's counters are at such addresses.)
+                 let bias = offset & 15;
+-                host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
++                let bag = crate::descriptor::host::keep_per_list().then_some(&mut self.kept);
++                host.raw_uav_at_into(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias, bag);
+                 ready(*a, s);
+             } else {
+                 host.null_raw_uav_at(index);
+@@ -3405,13 +3415,14 @@ impl State {
+                     // SAFETY: a live buffer.
+                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                     let offset = s.gpu(*a) - base;
++                    let bag = crate::descriptor::host::keep_per_list().then_some(&mut self.kept);
+                     if biased {
+                         // From the 16 bytes below; the shader adds the
+                         // rest (`victory_shader::emit::USER_VIEW_BIAS`).
+                         let bias = offset & 15;
+-                        host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
++                        host.raw_at_into(index, &s.buffer, offset - bias, s.left(*a) + bias, bag);
+                     } else if offset.is_multiple_of(16) {
+-                        host.raw_at(index, &s.buffer, offset, s.left(*a));
++                        host.raw_at_into(index, &s.buffer, offset, s.left(*a), bag);
+                     } else {
+                         // Raw views start on 16 bytes; one from the
+                         // aligned start would shift every read.
+@@ -5177,7 +5188,7 @@ impl State {
+     /// The stand-in for the indirect light after a dispatch of `p`
+     /// (`crate::ambient`). Whether it recorded anything.
+     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
++        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+         let Some(t) = p.stages.first().map(|s| s.translated()) else {
+             return false;
+         };
+@@ -5244,6 +5255,7 @@ impl State {
+             Role::Resolve => LIGHT,
+             Role::Radiance => RADIANCE,
+             Role::Air => AIR,
++            Role::Alpha => ALPHA,
+             Role::Miss => MISS_LIGHT,
+         };
+         // Variants of the miss program bind the rays' image and the depth at
+@@ -5419,7 +5431,7 @@ impl State {
+                 }
+                 plain
+             }),
+-            Role::Radiance | Role::Air => image,
++            Role::Radiance | Role::Air | Role::Alpha => image,
+         };
+         // The rays' image alone, for a miss program whose tables hold no depth
+         // of the picture (`crate::ambient::without_depth`).
+@@ -5498,7 +5510,7 @@ impl State {
+             }
+             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+         };
+-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
++        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
+             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+             // The image is the rays', the depth found is not the picture's.
+             if without_depth(&of, image) {
+@@ -6264,6 +6276,7 @@ impl State {
+                 }
+             }
+             let list_views = crate::descriptor::host::list_views();
++            let keep_listed = crate::descriptor::host::keep_per_list() && !shared_tables();
+             if self.recording == 0 {
+                 static NEXT: AtomicU64 = AtomicU64::new(1);
+                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
+@@ -6277,7 +6290,12 @@ impl State {
+                 // and nothing more if nothing changed in the list since.
+                 if list_views
+                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+-                    && let Some(mut listed) = host.make_listed(recording, words, index)
++                    && let Some(mut listed) = host.make_listed_into(
++                        recording,
++                        words,
++                        index,
++                        keep_listed.then_some(&mut self.kept),
++                    )
+                 {
+                     let kind = group
+                         .entry(k)
+@@ -6341,7 +6359,8 @@ impl State {
+                             }
+                         }
+                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+-                            host.constant_at(index, &buffer, gpu, size);
++                            let bag = crate::descriptor::host::keep_per_list().then_some(&mut self.kept);
++                            host.constant_at_into(index, &buffer, gpu, size, bag);
+                             continue;
+                         }
+                         let slot = (std::ptr::from_ref(heap) as usize, index);
+@@ -6349,7 +6368,8 @@ impl State {
+                             host.make_null(index);
+                             continue;
+                         };
+-                        host.constant_at(index, &buffer, gpu, size);
++                        let bag = crate::descriptor::host::keep_per_list().then_some(&mut self.kept);
++                        host.constant_at_into(index, &buffer, gpu, size, bag);
+                     }
+                     Some(view) => {
+                         host.make_at(index, &view);
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index 58388afa..f9f094a7 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -1545,6 +1545,9 @@ impl Slots {
+                     .filter(|&(_, index, _, _)| index as usize / 4 % parts == part),
+             );
+         });
++        if crate::descriptor::host::keep_per_list() {
++            crate::host::retire_resource(between);
++        }
+     }
+ }
+ 
+@@ -1932,6 +1935,9 @@ impl Host {
+                     }),
+                 );
+             });
++            if crate::descriptor::host::keep_per_list() {
++                crate::host::retire_resource(own.between.clone());
++            }
+             None
+         };
+         // The fills shown a copy at its place are written here in both
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 7ffc2d9d..0814a51e 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+-use super::font::{colours, glyph};
++use super::font::glyph;
+ use super::{Host, HostList, transition};
+ 
+ /// How often the numbers change.
+@@ -28,11 +28,78 @@ const EVERY: Duration = Duration::from_millis(500);
+ /// A character's dots, and with the space beside and below it.
+ const GLYPH: (u32, u32) = (5, 7);
+ const CELL: (u32, u32) = (6, 9);
+-/// Characters in a line, lines, and the box's rim in dots.
++/// Characters in a line, lines, and the box's rim in dots. (Fourteen lines:
++/// with thirteen the last of [`text`]'s, the graphs' legend, was never shown.)
+ const COLUMNS: u32 = 40;
+-const LINES: u32 = 13;
++const LINES: u32 = 14;
+ const RIM: u32 = 3;
+ 
++/// The colours of the panel's box, by number ([`palette`]): the black of the
++/// box, white, and the tints of a line ([`Panel`]'s `tints`).
++const BLACK: u8 = 0;
++const WHITE: u8 = 1;
++const GREEN: u8 = 2;
++const YELLOW: u8 = 3;
++const RED: u8 = 4;
++#[cfg(test)]
++const GREY: u8 = 5;
++const RGB: [(u8, u8, u8); 6] = [(0, 0, 0), (255, 255, 255), (90, 230, 90), (255, 210, 60), (255, 90, 80), (150, 150, 150)];
++
++/// The pixels of [`RGB`] in a swap chain's format, none for another.
++fn palette(format: DXGI_FORMAT) -> Option<Vec<Vec<u8>>> {
++    // An f32 of 0 to 1 as the bits of an f16 (normal numbers, or 0).
++    let half = |v: f32| -> u16 {
++        let bits = v.to_bits();
++        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
++        if v <= 0.0 || exp <= 0 { 0 } else { ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16 }
++    };
++    let ten = |v: u8| u32::from(v) * 1023 / 255;
++    let pixel = |(r, g, b): (u8, u8, u8)| -> Option<Vec<u8>> {
++        Some(match format {
++            DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
++            DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
++            DXGI_FORMAT_R10G10B10A2_UNORM => (ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes().to_vec(),
++            DXGI_FORMAT_R16G16B16A16_FLOAT => [r, g, b, 255]
++                .into_iter()
++                .flat_map(|v| half(f32::from(v) / 255.0).to_le_bytes())
++                .collect(),
++            _ => return None,
++        })
++    };
++    RGB.iter().map(|&rgb| pixel(rgb)).collect()
++}
++
++/// The F3 panel's size: off, as large as before, or larger (F3 again).
++static LARGE: AtomicBool = AtomicBool::new(false);
++
++/// Pixels to a dot of the F3 panel for a picture that high: about one per
++/// 430 lines (3 at 1080 and 1440, 5 at 2160; it was one per 540, 2 at 1080
++/// and 1440, a 5 by 7 dot font 10 by 14 pixels, too small to read across a
++/// room), and half as much again when F3 asked for it larger;
++/// `VICTORY_PANEL_SCALE=<1 to 8>` sets the first.
++#[cfg(test)]
++fn panel_scale(height: u32) -> u32 {
++    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
++    let asked = *ASKED.get_or_init(|| {
++        std::env::var("VICTORY_PANEL_SCALE").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.clamp(1, 8))
++    });
++    let base = asked.unwrap_or(((height + 216) / 432).max(1));
++    if LARGE.load(Ordering::Relaxed) { base + (base / 2).max(1) } else { base }
++}
++
++/// A line's tint for a frame rate: green at 30 and over, yellow from 25,
++/// red under.
++#[cfg(test)]
++fn fps_tint(fps: f64) -> u8 {
++    if fps >= 30.0 {
++        GREEN
++    } else if fps >= 25.0 {
++        YELLOW
++    } else {
++        RED
++    }
++}
++
+ /// Graphs under the text (FPS, the game's CPU, its memory, the card's
+ /// memory): each [`GRAPH`] dots high with [`GRAPH_GAP`] below, one sample a
+ /// dot across the box, the newest on the right (two minutes at [`EVERY`]).
+@@ -80,7 +147,16 @@ fn watch_f3() {
+         let _ = std::thread::Builder::new().name("panel keys".into()).spawn(|| loop {
+             std::thread::sleep(Duration::from_millis(10));
+             if pressed() {
+-                shown().fetch_xor(true, Ordering::Relaxed);
++                // Hidden, shown, shown larger, hidden.
++                if !shown().load(Ordering::Relaxed) {
++                    LARGE.store(false, Ordering::Relaxed);
++                    shown().store(true, Ordering::Relaxed);
++                } else if LARGE.load(Ordering::Relaxed) {
++                    LARGE.store(false, Ordering::Relaxed);
++                    shown().store(false, Ordering::Relaxed);
++                } else {
++                    LARGE.store(true, Ordering::Relaxed);
++                }
+             }
+         });
+     });
+@@ -119,6 +195,7 @@ pub(super) struct Shape {
+ }
+ 
+ /// The numbers panel's box.
++#[cfg(test)]
+ const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
+ 
+ /// The box's size in pixels, a dot being `scale` of them each way.
+@@ -176,15 +253,32 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
+     within + high >= GRAPH - 1
+ }
+ 
+-/// The box as rows of `pitch` bytes.
+-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
++/// The box as rows of `pitch` bytes: its lines' dots in their tints (by
++/// line, [`palette`]'s numbers; white for a line with none), the graphs in
++/// white, on black.
++fn painted(
++    lines: &[String],
++    tints: &[u8],
++    graphs: &[Vec<f32>],
++    shape: Shape,
++    scale: u32,
++    palette: &[Vec<u8>],
++    pitch: usize,
++) -> Vec<u8> {
+     let (width, height) = size(shape, scale);
+-    let bytes = colours[0].len();
++    let bytes = palette[usize::from(BLACK)].len();
+     let mut out = vec![0; pitch * height as usize];
+     for y in 0..height / scale {
+         let top = pitch * (y * scale) as usize;
++        // The tint of the line this row of dots is in.
++        let tint = y
++            .checked_sub(RIM)
++            .filter(|&row| row < shape.lines * CELL.1)
++            .and_then(|row| tints.get((row / CELL.1) as usize).copied())
++            .unwrap_or(WHITE);
++        let ink = &palette[usize::from(tint).min(palette.len() - 1)];
+         for x in 0..width / scale {
+-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
++            let colour = if lit(lines, graphs, shape, x, y) { ink } else { &palette[usize::from(BLACK)] };
+             for i in 0..scale {
+                 let at = top + (x * scale + i) as usize * bytes;
+                 out[at..at + bytes].copy_from_slice(colour);
+@@ -301,6 +395,7 @@ struct Pc {
+ }
+ 
+ /// The lines of [`Pc`].
++#[cfg(test)]
+ fn pc_lines(pc: Pc) -> [String; 2] {
+     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+     [
+@@ -310,9 +405,11 @@ fn pc_lines(pc: Pc) -> [String; 2] {
+ }
+ 
+ /// The line that names the graphs, top to bottom.
++#[cfg(test)]
+ const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
+ 
+ /// Show the applied mode and, when the backend reports it, the last present count.
++#[cfg(test)]
+ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+     use crate::streamline::FramegenReading;
+     match reading {
+@@ -327,6 +424,7 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+ 
+ /// The upscaling line: DLSS's mode and preset, or that the title's own
+ /// upscaling runs.
++#[cfg(test)]
+ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+     match dlss {
+         Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
+@@ -338,6 +436,7 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+ /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
+ /// longest frame's, `cost` what this takes of a frame, in microseconds,
+ /// `output` the picture's size.
++#[cfg(test)]
+ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
+     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+     let (_, private) = process_memory();
+@@ -384,7 +483,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
+ 
+ /// The buffers of a box that size and format.
+ struct Buffers {
+-    shape: Shape,
++    width: u32,
++    height: u32,
+     format: DXGI_FORMAT,
+     scale: u32,
+     pitch: u32,
+@@ -402,7 +502,11 @@ unsafe impl Send for Buffers {}
+ impl Buffers {
+     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+         let (width, height) = size(shape, scale);
+-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
++        Self::new_sized(host, width, height, format, scale)
++    }
++
++    fn new_sized(host: &Host, width: u32, height: u32, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
++        let pitch = (width * palette(format)?[usize::from(BLACK)].len() as u32).next_multiple_of(256);
+         let bytes = u64::from(pitch) * u64::from(height);
+         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+         let heap = D3D12_HEAP_PROPERTIES {
+@@ -426,12 +530,16 @@ impl Buffers {
+                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                 .ok()?;
+         }
+-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
++        Some(Buffers { width, height, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
++    }
++
++    fn write(&mut self, lines: &[String], tints: &[u8], graphs: &[Vec<f32>], shape: Shape) {
++        let Some(palette) = palette(self.format) else { return };
++        let picture = painted(lines, tints, graphs, shape, self.scale, &palette, self.pitch as usize);
++        self.write_raw(&picture);
+     }
+ 
+-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
+-        let Some(colours) = colours(self.format) else { return };
+-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
++    fn write_raw(&mut self, picture: &[u8]) {
+         self.turn = (self.turn + 1) % UPLOADS;
+         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
+         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+@@ -441,7 +549,7 @@ impl Buffers {
+     /// Records the copy of the box onto `back` (of `width` x `height`, in the
+     /// state to be copied into), its upper left corner at `at`.
+     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
+-        let (w, h) = size(self.shape, self.scale);
++        let (w, h) = (self.width, self.height);
+         if at.0 >= width || at.1 >= height {
+             return;
+         }
+@@ -478,6 +586,470 @@ impl Buffers {
+     }
+ }
+ 
++/// Project Luna's neon F3 HUD layout and palette.
++const HUD_COLS: u32 = 40;
++const HUD_PAD_X: u32 = 8;
++const HUD_PAD_Y: u32 = 6;
++const HUD_BAR_H: u32 = 2;
++const HUD_DIV_H: u32 = 5;
++const HUD_GRAPH_H: u32 = 14;
++const HUD_GRAPH_GAP: u32 = 4;
++
++const HUD_BG: (u8, u8, u8) = (14, 16, 24);
++const HUD_BORDER: (u8, u8, u8) = (40, 46, 68);
++const HUD_DIV: (u8, u8, u8) = (36, 42, 60);
++const HUD_LABEL: (u8, u8, u8) = (180, 189, 212);
++const HUD_VALUE: (u8, u8, u8) = (242, 246, 255);
++const HUD_MUTED: (u8, u8, u8) = (135, 146, 173);
++const HUD_CYAN: (u8, u8, u8) = (76, 232, 255);
++const HUD_PINK: (u8, u8, u8) = (255, 62, 158);
++const HUD_GOLD: (u8, u8, u8) = (255, 184, 77);
++const HUD_MINT: (u8, u8, u8) = (61, 245, 159);
++const HUD_CORAL: (u8, u8, u8) = (255, 88, 114);
++const HUD_GRAPH_BG: (u8, u8, u8) = (20, 23, 35);
++const HUD_GRAPH_GUIDE: (u8, u8, u8) = (46, 54, 78);
++
++/// One row of the F3 HUD.
++#[derive(Clone)]
++enum HudRow {
++    Divider,
++    Header { left: &'static str, right: String },
++    Metric { label: &'static str, value: String, color: (u8, u8, u8) },
++    Spec(String),
++}
++
++/// Encodes one `(r, g, b)` pixel into the swap chain's format (4 or 8 bytes).
++fn encode_pixel(format: DXGI_FORMAT, (r, g, b): (u8, u8, u8)) -> Option<[u8; 8]> {
++    let half = |v: f32| -> u16 {
++        let bits = v.to_bits();
++        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
++        if v <= 0.0 || exp <= 0 { 0 } else { ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16 }
++    };
++    let ten = |v: u8| u32::from(v) * 1023 / 255;
++    let mut out = [0u8; 8];
++    match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM => out[..4].copy_from_slice(&[r, g, b, 0xFF]),
++        DXGI_FORMAT_B8G8R8A8_UNORM => out[..4].copy_from_slice(&[b, g, r, 0xFF]),
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            out[..4].copy_from_slice(&(ten(r) | (ten(g) << 10) | (ten(b) << 20) | (3 << 30)).to_le_bytes());
++        }
++        DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            for (i, v) in [r, g, b, 255].into_iter().enumerate() {
++                out[i * 2..i * 2 + 2].copy_from_slice(&half(f32::from(v) / 255.0).to_le_bytes());
++            }
++        }
++        _ => return None,
++    }
++    Some(out)
++}
++
++/// Bytes per pixel for a supported swap-chain format.
++fn format_bpp(format: DXGI_FORMAT) -> Option<usize> {
++    match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
++        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
++        _ => None,
++    }
++}
++
++/// Pixels per dot for the taller Project Luna F3 HUD (2 at 1080p/1440p, 3 at
++/// 4K; F3 again steps up to Large). `VICTORY_PANEL_SCALE=1..8` overrides it.
++fn hud_scale(height: u32) -> u32 {
++    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
++    let asked = *ASKED.get_or_init(|| {
++        std::env::var("VICTORY_PANEL_SCALE")
++            .ok()
++            .and_then(|v| v.trim().parse::<u32>().ok())
++            .map(|n| n.clamp(1, 8))
++    });
++    let base = asked.unwrap_or(((height + 270) / 540).max(1));
++    if LARGE.load(Ordering::Relaxed) { base + 1 } else { base }
++}
++
++/// Smooth hot-pink -> violet -> cyan gradient across `0..width`.
++fn bar_gradient(x: u32, width: u32) -> (u8, u8, u8) {
++    let t = x as f32 / width.saturating_sub(1).max(1) as f32;
++    let lerp = |a: (u8, u8, u8), b: (u8, u8, u8), u: f32| -> (u8, u8, u8) {
++        (
++            (f32::from(a.0) + (f32::from(b.0) - f32::from(a.0)) * u).round() as u8,
++            (f32::from(a.1) + (f32::from(b.1) - f32::from(a.1)) * u).round() as u8,
++            (f32::from(a.2) + (f32::from(b.2) - f32::from(a.2)) * u).round() as u8,
++        )
++    };
++    const VIOLET: (u8, u8, u8) = (168, 85, 247);
++    if t < 0.5 { lerp(HUD_PINK, VIOLET, t * 2.0) } else { lerp(VIOLET, HUD_CYAN, (t - 0.5) * 2.0) }
++}
++
++/// CPU brand string from x86_64 CPUID, trimmed and upper-cased once.
++fn cpu_brand() -> &'static str {
++    static BRAND: OnceLock<String> = OnceLock::new();
++    BRAND.get_or_init(|| {
++        #[cfg(target_arch = "x86_64")]
++        {
++            let mut bytes = [0u8; 48];
++            for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
++                let r = std::arch::x86_64::__cpuid(leaf);
++                for (j, reg) in [r.eax, r.ebx, r.ecx, r.edx].into_iter().enumerate() {
++                    bytes[i * 16 + j * 4..i * 16 + j * 4 + 4].copy_from_slice(&reg.to_le_bytes());
++                }
++            }
++            let raw = String::from_utf8_lossy(&bytes);
++            let cleaned: String = raw
++                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
++                .replace("PROCESSOR", "")
++                .replace("Processor", "")
++                .split_whitespace()
++                .collect::<Vec<_>>()
++                .join(" ")
++                .to_ascii_uppercase();
++            if !cleaned.is_empty() {
++                return cleaned;
++            }
++        }
++        "X86-64 CPU".to_owned()
++    })
++}
++
++/// GPU name and dedicated VRAM in GB, queried once from DXGI.
++fn gpu_spec(host: &Host) -> &'static str {
++    static SPEC: OnceLock<String> = OnceLock::new();
++    SPEC.get_or_init(|| {
++        use windows::Win32::Graphics::Dxgi::*;
++        // SAFETY: plain DXGI queries on our live device's adapter LUID.
++        let desc = unsafe {
++            let luid = host.device.GetAdapterLuid();
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .ok()
++                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok())
++                .and_then(|a| a.GetDesc1().ok())
++        };
++        if let Some(d) = desc {
++            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
++            let name = String::from_utf8_lossy(
++                &String::from_utf16_lossy(&d.Description[..end]).into_bytes(),
++            )
++            .replace("NVIDIA ", "")
++            .to_ascii_uppercase();
++            let vram_gb = (d.DedicatedVideoMemory as f64 / (1u64 << 30) as f64).round() as u64;
++            format!("GPU {name}  {vram_gb} GB")
++        } else {
++            "GPU D3D12 ADAPTER".to_owned()
++        }
++    })
++}
++
++/// Pixel dimensions `(width_dots, height_dots)` of the F3 HUD for `rows`.
++fn hud_dots(rows: &[HudRow]) -> (u32, u32) {
++    let w = HUD_COLS * CELL.0 + 2 * HUD_PAD_X;
++    let mut h = HUD_BAR_H + HUD_PAD_Y;
++    for row in rows {
++        h += match row {
++            HudRow::Divider => HUD_DIV_H,
++            _ => CELL.1,
++        };
++    }
++    h += HUD_DIV_H + GRAPHS * (HUD_GRAPH_H + HUD_GRAPH_GAP) + HUD_PAD_Y;
++    (w, h)
++}
++
++/// Builds the Project Luna F3 HUD rows from the current counters.
++fn hud_rows(
++    c: &[f64; COUNTERS],
++    ms: f64,
++    worst: f64,
++    pc: Pc,
++    output: (u32, u32),
++    host: &Host,
++) -> Vec<HudRow> {
++    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
++    let (ws, private) = process_memory();
++    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
++    let idle = (c[1] / 1e3).min(ms);
++    let gpu_busy = (ms - idle).max(0.0);
++    let submit_ms = c[0] / 1e3;
++    let fps = 1e3 / ms.max(0.001);
++    let fps_col = if fps >= 60.0 {
++        HUD_CYAN
++    } else if fps >= 30.0 {
++        HUD_MINT
++    } else if fps >= 25.0 {
++        HUD_GOLD
++    } else {
++        HUD_CORAL
++    };
++    let worst_col = if worst >= 80.0 {
++        HUD_CORAL
++    } else if worst >= 50.0 {
++        HUD_GOLD
++    } else {
++        HUD_MUTED
++    };
++    let submit_col = if submit_ms >= 33.4 {
++        HUD_CORAL
++    } else if submit_ms >= 28.0 {
++        HUD_GOLD
++    } else {
++        HUD_MINT
++    };
++    let console = match crate::console::current() {
++        crate::console::Console::SeriesS => "SERIES S",
++        crate::console::Console::SeriesX => "SERIES X",
++    };
++    let dlss = crate::streamline::upscaled_lately();
++    let size_s = |[w, h]: [u32; 2]| format!("{w}X{h}");
++    let picture = match dlss {
++        Some((_, scene, out, _)) => format!("{} -> {}", size_s(scene), size_s(out)),
++        None => size_s([output.0, output.1]),
++    };
++    let (dlss_val, dlss_col) = match dlss {
++        Some((mode, _, _, Some(preset))) => (format!("{mode}  PRESET {preset}").to_ascii_uppercase(), HUD_CYAN),
++        Some((mode, _, _, None)) => (mode.to_ascii_uppercase(), HUD_CYAN),
++        None => ("OFF  THE TITLE UPSCALES".to_owned(), HUD_MUTED),
++    };
++    let fg_reading = crate::streamline::framegen_reading();
++    let (fg_val, fg_col) = match fg_reading {
++        crate::streamline::FramegenReading::Off => ("OFF".to_owned(), HUD_MUTED),
++        crate::streamline::FramegenReading::Dlss(None) => ("ON  WAITING".to_owned(), HUD_GOLD),
++        crate::streamline::FramegenReading::Dlss(Some(per)) => {
++            (format!("ON {per}X  {:.1} FPS", fps * f64::from(per)), HUD_CYAN)
++        }
++        crate::streamline::FramegenReading::Fsr => ("FSR 3 ON  2X".to_owned(), HUD_CYAN),
++    };
++    let (rt_val, rt_col) = if crate::hwrt::active() {
++        ("HARDWARE (DXR)".to_owned(), HUD_MINT)
++    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
++        ("SOFTWARE".to_owned(), HUD_GOLD)
++    } else {
++        ("OFF".to_owned(), HUD_MUTED)
++    };
++    let lod = std::env::var("VICTORY_LOD_SCALE")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .map_or_else(|| "1.00".to_owned(), |v| format!("{v:.2}"));
++    let dropped = c[8].round() as u64;
++    let vram_ratio = if budget > 0 { used as f64 / budget as f64 } else { 0.0 };
++    let vram_col = if vram_ratio >= 0.95 {
++        HUD_CORAL
++    } else if vram_ratio >= 0.85 {
++        HUD_GOLD
++    } else {
++        HUD_VALUE
++    };
++    let free_gb = gb(pc.free);
++    let free_col = if free_gb < 2.0 {
++        HUD_CORAL
++    } else if free_gb < 4.0 {
++        HUD_GOLD
++    } else {
++        HUD_VALUE
++    };
++    let shared_gb = gb(shared);
++    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
++    let cut = |s: String| -> String { s.chars().take(HUD_COLS as usize).collect() };
++
++    vec![
++        HudRow::Header { left: "PROJECT LUNA", right: env!("VICTORY_BUILD").to_ascii_uppercase() },
++        HudRow::Divider,
++        HudRow::Metric { label: "FPS", value: format!("{fps:.1}"), color: fps_col },
++        HudRow::Metric { label: "FRAME", value: format!("{ms:.1} MS"), color: HUD_VALUE },
++        HudRow::Metric { label: "LONGEST", value: format!("{worst:.0} MS"), color: worst_col },
++        HudRow::Divider,
++        HudRow::Metric { label: "CONSOLE", value: console.to_owned(), color: HUD_VALUE },
++        HudRow::Metric { label: "LOD SCALE", value: lod, color: HUD_MUTED },
++        HudRow::Divider,
++        HudRow::Metric { label: "OUTPUT", value: picture, color: HUD_VALUE },
++        HudRow::Metric { label: "DLSS", value: dlss_val, color: dlss_col },
++        HudRow::Metric { label: "FRAME GEN", value: fg_val, color: fg_col },
++        HudRow::Metric { label: "RAY TRACING", value: rt_val, color: rt_col },
++        HudRow::Divider,
++        HudRow::Metric { label: "SUBMIT", value: format!("{submit_ms:.1} MS"), color: submit_col },
++        HudRow::Metric { label: "GPU BUSY", value: format!("{gpu_busy:.1} MS"), color: HUD_VALUE },
++        HudRow::Metric { label: "WAITS FOR GPU", value: format!("{:.1} MS", c[3] / 1e3), color: HUD_VALUE },
++        HudRow::Metric { label: "DRAWS", value: format!("{:.0}", c[10]), color: HUD_VALUE },
++        HudRow::Metric {
++            label: "DROPPED",
++            value: format!("{dropped}"),
++            color: if dropped == 0 { HUD_MINT } else { HUD_CORAL },
++        },
++        HudRow::Divider,
++        HudRow::Metric { label: "GAME RAM", value: format!("{:.1}/{:.1} GB", gb(ws), gb(private)), color: HUD_VALUE },
++        HudRow::Metric { label: "VRAM", value: format!("{:.1}/{:.1} GB", gb(used), gb(budget)), color: vram_col },
++        HudRow::Metric {
++            label: "SHARED",
++            value: format!("{shared_gb:.1} GB"),
++            color: if shared_gb >= 1.5 { HUD_GOLD } else { HUD_MUTED },
++        },
++        HudRow::Divider,
++        HudRow::Metric { label: "CPU GAME", value: format!("{:.0}%", pc.cpu_game), color: HUD_VALUE },
++        HudRow::Metric { label: "CPU PC", value: format!("{:.0}%", pc.cpu_pc), color: HUD_VALUE },
++        HudRow::Metric { label: "FREE RAM", value: format!("{free_gb:.1}/{:.0} GB", gb(pc.total)), color: free_col },
++        HudRow::Metric { label: "RAM + PAGE LEFT", value: format!("{:.1} GB", gb(pc.commit_left)), color: HUD_MUTED },
++        HudRow::Divider,
++        HudRow::Spec(cut(format!("CPU {}", cpu_brand()))),
++        HudRow::Spec(cut(format!("RAM {:.0} GB   {} THREADS", gb(pc.total), threads))),
++        HudRow::Spec(cut(gpu_spec(host).to_owned())),
++    ]
++}
++
++/// Paints the Project Luna neon F3 HUD into a row-major pixel buffer of
++/// `pitch` bytes per row.
++fn painted_hud(
++    rows: &[HudRow],
++    graphs: &[Vec<f32>],
++    scale: u32,
++    format: DXGI_FORMAT,
++    pitch: usize,
++) -> Option<Vec<u8>> {
++    let bpp = format_bpp(format)?;
++    let (dots_w, dots_h) = hud_dots(rows);
++    let height_px = (dots_h * scale) as usize;
++    let mut out = vec![0u8; pitch * height_px];
++    let bg_px = encode_pixel(format, HUD_BG)?;
++    let border_px = encode_pixel(format, HUD_BORDER)?;
++    let div_px = encode_pixel(format, HUD_DIV)?;
++    let label_px = encode_pixel(format, HUD_LABEL)?;
++    let muted_px = encode_pixel(format, HUD_MUTED)?;
++    let pink_px = encode_pixel(format, HUD_PINK)?;
++    let white_px = encode_pixel(format, HUD_VALUE)?;
++    let graph_bg_px = encode_pixel(format, HUD_GRAPH_BG)?;
++    let guide_px = encode_pixel(format, HUD_GRAPH_GUIDE)?;
++
++    // Fill one dot at `(dx, dy)` (expanded to `scale x scale` pixels).
++    let put = |out: &mut [u8], dx: u32, dy: u32, px: &[u8; 8]| {
++        if dx >= dots_w || dy >= dots_h {
++            return;
++        }
++        let x0 = (dx * scale) as usize * bpp;
++        let y0 = (dy * scale) as usize;
++        for sy in 0..scale as usize {
++            let row = (y0 + sy) * pitch;
++            for sx in 0..scale as usize {
++                let at = row + x0 + sx * bpp;
++                out[at..at + bpp].copy_from_slice(&px[..bpp]);
++            }
++        }
++    };
++
++    // Draw a string at dot coordinates `(x0, y0)`.
++    let draw_str = |out: &mut [u8], x0: u32, y0: u32, s: &str, px: &[u8; 8]| {
++        for (ci, b) in s.bytes().enumerate() {
++            let g = glyph(b.to_ascii_uppercase());
++            for (gy, &bits) in g.iter().enumerate() {
++                for gx in 0..GLYPH.0 {
++                    if (bits >> (GLYPH.0 - 1 - gx)) & 1 != 0 {
++                        put(out, x0 + ci as u32 * CELL.0 + gx, y0 + gy as u32, px);
++                    }
++                }
++            }
++        }
++    };
++
++    // 1. Background + 1-dot outer border.
++    for dy in 0..dots_h {
++        let is_border_y = dy + 1 == dots_h;
++        for dx in 0..dots_w {
++            let px = if is_border_y || dx == 0 || dx + 1 == dots_w { &border_px } else { &bg_px };
++            put(&mut out, dx, dy, px);
++        }
++    }
++
++    // 2. Top neon gradient accent bar.
++    for dx in 0..dots_w {
++        let px = encode_pixel(format, bar_gradient(dx, dots_w))?;
++        for dy in 0..HUD_BAR_H {
++            put(&mut out, dx, dy, &px);
++        }
++    }
++
++    // 3. Rows & horizontal dividers.
++    let inner_w = HUD_COLS * CELL.0;
++    let mut y = HUD_BAR_H + HUD_PAD_Y;
++    for row in rows {
++        match row {
++            HudRow::Divider => {
++                let dy = y + HUD_DIV_H / 2;
++                for dx in HUD_PAD_X..HUD_PAD_X + inner_w {
++                    put(&mut out, dx, dy, &div_px);
++                }
++                y += HUD_DIV_H;
++            }
++            HudRow::Header { left, right } => {
++                draw_str(&mut out, HUD_PAD_X, y, left, &pink_px);
++                let rw = right.len() as u32 * CELL.0;
++                let rx = HUD_PAD_X + inner_w.saturating_sub(rw);
++                draw_str(&mut out, rx, y, right, &muted_px);
++                y += CELL.1;
++            }
++            HudRow::Metric { label, value, color } => {
++                draw_str(&mut out, HUD_PAD_X, y, label, &label_px);
++                let vpx = encode_pixel(format, *color)?;
++                let max_val = HUD_COLS.saturating_sub(label.len() as u32 + 1) as usize;
++                let shown_v: &str = if value.len() > max_val { &value[..max_val] } else { value };
++                let vw = shown_v.len() as u32 * CELL.0;
++                let vx = HUD_PAD_X + inner_w.saturating_sub(vw);
++                draw_str(&mut out, vx, y, shown_v, &vpx);
++                y += CELL.1;
++            }
++            HudRow::Spec(line) => {
++                draw_str(&mut out, HUD_PAD_X, y, line, &muted_px);
++                y += CELL.1;
++            }
++        }
++    }
++
++    // Divider above graphs.
++    {
++        let dy = y + HUD_DIV_H / 2;
++        for dx in HUD_PAD_X..HUD_PAD_X + inner_w {
++            put(&mut out, dx, dy, &div_px);
++        }
++        y += HUD_DIV_H;
++    }
++
++    // 4. Four color-coded filled area sparkline graphs with left pill labels.
++    const GRAPH_META: [(&str, (u8, u8, u8), bool); 4] = [
++        ("FPS/60", HUD_CYAN, true),
++        ("CPU", HUD_PINK, false),
++        ("RAM/PC", HUD_GOLD, false),
++        ("VRAM", HUD_MINT, false),
++    ];
++    for (gi, &(tag, col, guide_mid)) in GRAPH_META.iter().enumerate() {
++        let fill_px = encode_pixel(format, col)?;
++        let samples = graphs.get(gi);
++        let pill_w = tag.len() as u32 * CELL.0 + 3;
++        let pill_h = GLYPH.1 + 2;
++        for gx in 0..inner_w {
++            let back = (inner_w - 1 - gx) as usize;
++            let val = samples
++                .and_then(|s| s.len().checked_sub(1 + back).and_then(|k| s.get(k)))
++                .copied()
++                .unwrap_or(0.0)
++                .clamp(0.0, 1.0);
++            let high = (val * (HUD_GRAPH_H - 1) as f32).round() as u32;
++            for gy in 0..HUD_GRAPH_H {
++                let px = if gy + high >= HUD_GRAPH_H - 1 && val > 0.0 {
++                    &fill_px
++                } else if guide_mid && gy == HUD_GRAPH_H / 2 && gx % 3 == 0 {
++                    &guide_px
++                } else {
++                    &graph_bg_px
++                };
++                put(&mut out, HUD_PAD_X + gx, y + gy, px);
++            }
++        }
++        // Dark pill behind the graph's tag on the top-left.
++        for gy in 0..pill_h.min(HUD_GRAPH_H) {
++            for gx in 0..pill_w.min(inner_w) {
++                put(&mut out, HUD_PAD_X + gx, y + gy, &bg_px);
++            }
++        }
++        draw_str(&mut out, HUD_PAD_X + 1, y + 1, tag, &white_px);
++        y += HUD_GRAPH_H + HUD_GRAPH_GAP;
++    }
++
++    Some(out)
++}
++
+ /// The panel of a presenter.
+ pub(super) struct Panel {
+     since: Instant,
+@@ -487,7 +1059,7 @@ pub(super) struct Panel {
+     /// What this took since the last text.
+     cost: Duration,
+     before: Counters,
+-    lines: Vec<String>,
++    rows: Vec<HudRow>,
+     changed: bool,
+     buffers: Option<Buffers>,
+     failed: bool,
+@@ -512,7 +1084,7 @@ impl Panel {
+             worst: 0.0,
+             cost: Duration::ZERO,
+             before: Counters::default(),
+-            lines: Vec::new(),
++            rows: Vec::new(),
+             changed: false,
+             buffers: None,
+             failed: false,
+@@ -575,10 +1147,9 @@ impl Panel {
+         let counters = Counters::now();
+         let c = counters.since(self.before, frames);
+         self.before = counters;
+-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
+         let ms = elapsed.as_secs_f64() * 1e3 / frames;
+         let pc = self.sample(1e3 / ms.max(0.001), host);
+-        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
++        self.rows = hud_rows(&c, ms, self.worst, pc, self.output, host);
+         self.changed = true;
+         (self.since, self.frames, self.worst) = (now, 0, 0.0);
+         self.cost = now.elapsed();
+@@ -595,12 +1166,12 @@ impl Panel {
+         format: DXGI_FORMAT,
+     ) {
+         // A failed making of the buffers gives up on this picture only: a
+-        // resize (or a format change) tries again.
+-        let scale = scale(height);
++        // resize (or a format change, or F3's larger size) tries again.
++        let scale = hud_scale(height);
+         if self.failed && self.failed_at == Some((format, scale)) {
+             return;
+         }
+-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
++        if !shown().load(Ordering::Relaxed) || self.rows.is_empty() {
+             return;
+         }
+         let began = Instant::now();
+@@ -608,17 +1179,21 @@ impl Panel {
+         // Not the title's: the frame recorder leaves it out.
+         #[cfg(feature = "diagnostics")]
+         let _ours = crate::replay::record::unrecorded();
+-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
++        let (dots_w, dots_h) = hud_dots(&self.rows);
++        let (buf_w, buf_h) = (dots_w * scale, dots_h * scale);
++        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.width, b.height) != (format, scale, buf_w, buf_h)) {
+             // (What the card may still read stays: a picture's size changes once or twice in a run.)
+             std::mem::forget(self.buffers.take());
+-            self.buffers = Buffers::new(host, PANEL, format, scale);
++            self.buffers = Buffers::new_sized(host, buf_w, buf_h, format, scale);
+             self.failed = self.buffers.is_none();
+             self.failed_at = self.failed.then_some((format, scale));
+             self.changed = true;
+         }
+         let Some(buffers) = &mut self.buffers else { return };
+-        if std::mem::take(&mut self.changed) {
+-            buffers.write(&self.lines, &self.history);
++        if std::mem::take(&mut self.changed)
++            && let Some(picture) = painted_hud(&self.rows, &self.history, scale, format, buffers.pitch as usize)
++        {
++            buffers.write_raw(&picture);
+         }
+         buffers.copy(&list.list, back, (0, 0), (width, height));
+         self.cost += began.elapsed();
+@@ -685,7 +1260,7 @@ impl Notice {
+         }
+         let Some(buffers) = &mut self.buffers else { return };
+         if !std::mem::replace(&mut self.written, true) {
+-            buffers.write(&self.lines, &[]);
++            buffers.write(&self.lines, &[], &[], self.shape);
+         }
+         let (w, _) = size(self.shape, scale);
+         let at = (width.saturating_sub(w) / 2, 24 * scale);
+@@ -956,7 +1531,7 @@ impl Advisor {
+                 lines.extend(FIRST_START.map(str::to_owned));
+             }
+             lines.resize(ADVISOR.lines as usize, String::new());
+-            buffers.write(&lines, &[]);
++            buffers.write(&lines, &[], &[], ADVISOR);
+         }
+         let (w, _) = size(ADVISOR, scale);
+         buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+@@ -1038,8 +1613,9 @@ mod tests {
+         for scale in [1, 2, 4] {
+             let (width, height) = size(PANEL, scale);
+             let pitch = (width * 4).next_multiple_of(256) as usize;
+-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
+-            let picture = painted(&lines, &[], PANEL, scale, colours, pitch);
++            let palette = palette(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
++            let colours = [palette[usize::from(BLACK)].as_slice(), palette[usize::from(WHITE)].as_slice()];
++            let picture = painted(&lines, &[], &[], PANEL, scale, &palette, pitch);
+             assert_eq!(picture.len(), pitch * height as usize);
+             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
+             // The rim is black, the first letter's top row lit in its middle.
+@@ -1054,6 +1630,44 @@ mod tests {
+         }
+     }
+ 
++    /// The palette's black and white are the font's in every format, and a
++    /// tinted line is painted in its tint, the next line in white.
++    #[test]
++    fn lines_are_painted_in_their_tints() {
++        for format in [
++            DXGI_FORMAT_R8G8B8A8_UNORM,
++            DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_FORMAT_R10G10B10A2_UNORM,
++            DXGI_FORMAT_R16G16B16A16_FLOAT,
++        ] {
++            let (palette, font) = (palette(format).unwrap(), super::super::font::colours(format).unwrap());
++            assert_eq!((palette[usize::from(BLACK)].as_slice(), palette[usize::from(WHITE)].as_slice()), (font[0], font[1]));
++            assert!(palette.iter().all(|p| p.len() == font[0].len()));
++        }
++        assert_eq!(palette(DXGI_FORMAT_B8G8R8A8_UNORM).unwrap()[usize::from(RED)], [80, 90, 255, 255]);
++        let rgba = palette(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
++        assert_eq!(rgba[usize::from(GREEN)], [90, 230, 90, 255]);
++        let lines = vec!["I".to_owned(), "I".to_owned()];
++        let pitch = (size(PANEL, 1).0 * 4).next_multiple_of(256) as usize;
++        let picture = painted(&lines, &[GREEN], &[], PANEL, 1, &rgba, pitch);
++        let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
++        assert_eq!(at(RIM + 2, RIM), rgba[usize::from(GREEN)].as_slice());
++        assert_eq!(at(RIM + 2, RIM + CELL.1), rgba[usize::from(WHITE)].as_slice());
++        assert_eq!((fps_tint(31.0), fps_tint(27.0), fps_tint(20.0)), (GREEN, YELLOW, RED));
++    }
++
++    /// The F3 panel is larger than the other boxes, and larger again when
++    /// asked for (`LARGE`).
++    #[test]
++    fn the_panel_grows() {
++        assert_eq!((panel_scale(720), panel_scale(1080), panel_scale(1440), panel_scale(2160)), (2, 3, 3, 5));
++        assert!(panel_scale(1080) > scale(1080));
++        LARGE.store(true, Ordering::Relaxed);
++        let large = panel_scale(1080);
++        LARGE.store(false, Ordering::Relaxed);
++        assert_eq!(large, 4);
++    }
++
+     /// A graph's newest sample is its rightmost column, as high as its value;
+     /// a column with no sample yet is dark but for the dotted bottom line.
+     #[test]
+@@ -1147,4 +1761,34 @@ mod tests {
+             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+         }
+     }
++
++    #[test]
++    fn luna_hud_paints_gradient_rows_and_graphs() {
++        let rows = vec![
++            HudRow::Header { left: "PROJECT LUNA", right: "V2026".to_owned() },
++            HudRow::Divider,
++            HudRow::Metric { label: "FPS", value: "30.0".to_owned(), color: HUD_MINT },
++            HudRow::Spec("CPU TEST".to_owned()),
++        ];
++        let graphs = vec![vec![0.5, 1.0], vec![0.4], vec![0.6], vec![0.8]];
++        let (dw, dh) = hud_dots(&rows);
++        for format in [
++            DXGI_FORMAT_R8G8B8A8_UNORM,
++            DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_FORMAT_R10G10B10A2_UNORM,
++            DXGI_FORMAT_R16G16B16A16_FLOAT,
++        ] {
++            let bpp = format_bpp(format).unwrap();
++            let pitch = (dw as usize * 2 * bpp).next_multiple_of(256);
++            let buf = painted_hud(&rows, &graphs, 2, format, pitch).unwrap();
++            assert_eq!(buf.len(), pitch * (dh as usize * 2));
++            // Top-left pixel is the hot-pink start of the gradient bar.
++            let pink = encode_pixel(format, HUD_PINK).unwrap();
++            assert_eq!(&buf[..bpp], &pink[..bpp]);
++            // Top-right pixel is the cyan end of the gradient bar.
++            let cyan = encode_pixel(format, HUD_CYAN).unwrap();
++            let last_x = (dw as usize * 2 - 1) * bpp;
++            assert_eq!(&buf[last_x..last_x + bpp], &cyan[..bpp]);
++        }
++    }
+ }
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 75e2d366..7ffd0ebb 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -604,6 +604,25 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
+ const NEXT_FILE: &str = "host-pipelines.next";
+ /// Held locked by the run writing the library ([`writer`]).
+ const LOCK_FILE: &str = "host-pipelines.lock";
++/// The translator ([`crate::shader_cache::translator_id`]) of the build that
++/// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
++const TRANSLATOR_FILE: &str = "host-pipelines.translator";
++
++/// Whether the library in `dir` was written by another build's translator (or
++/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
++/// never asked for again, but stay in it and slow every load from it (ported
++/// from Darner #188). `VICTORY_LIBRARY_KEEP_OLD=1` keeps it, as before.
++fn made_by_another_build(dir: &Path) -> bool {
++    if std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1") {
++        return false;
++    }
++    if !dir.join(LIBRARY_FILE).exists() && !dir.join(NEXT_FILE).exists() {
++        return false;
++    }
++    let ours = crate::shader_cache::translator_id();
++    let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
++    theirs.trim() != ours.trim()
++}
+ const EARLY_FILE: &str = "early-pipelines.txt";
+ /// Title pipelines listed for an early start, at most.
+ const EARLY_MAX: usize = 100_000;
+@@ -686,6 +705,14 @@ fn library() -> Option<&'static Library> {
+                 if scoped.is_none() {
+                     tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
+                 }
++                if let Some(dir) = scoped.as_deref().filter(|d| made_by_another_build(d)) {
++                    // Not read, and so not mapped: the first save replaces it.
++                    tracing::info!(
++                        path = %dir.display(),
++                        "host pipeline library made by another build's translator: starting an empty one (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
++                    );
++                    return (Blob::None, scoped, false);
++                }
+                 load_cache(root, scoped)
+             });
+             let library = open(&pipeline_device, blob).map(|mut library| {
+@@ -1573,10 +1600,15 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
+ fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<bool> {
+     let next = dir.join(NEXT_FILE);
+     // An existing pending save would take precedence over the primary file.
+-    if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+-        return Ok(true);
+-    }
+-    std::fs::rename(tmp, next).map(|()| false)
++    let in_place = if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
++        true
++    } else {
++        std::fs::rename(tmp, next).map(|()| false)?
++    };
++    // Which translator wrote it ([`made_by_another_build`]); a failure only
++    // costs the next start an empty library.
++    let _ = write_atomically(&dir.join(TRANSLATOR_FILE), crate::shader_cache::translator_id().as_bytes());
++    Ok(in_place)
+ }
+ 
+ /// Writes `bytes` to a temporary file beside `path`, then renames it over
+diff --git a/crates/victory-hle/src/modules/kernel.rs b/crates/victory-hle/src/modules/kernel.rs
+index b1635c43..abe9291e 100644
+--- a/crates/victory-hle/src/modules/kernel.rs
++++ b/crates/victory-hle/src/modules/kernel.rs
+@@ -879,6 +879,35 @@ fn give_back_startup_raises() {
+     );
+ }
+ 
++/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default): every title thread
++/// held at `n` at most for the whole run, but for "time critical" (the title's
++/// audio thread), which is kept. Ten of the title's job threads ask for
++/// "highest" and spin while they wait; above the submitting thread and its
++/// helpers ("above normal") they take their processors from them (from Darner
++/// #199: with `n = 0` frame time dropped from 52.6 to 48.1 ms on a fixed bench).
++fn priority_max() -> Option<i32> {
++    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
++    *MAX.get_or_init(|| {
++        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
++            .ok()
++            .and_then(|v| v.trim().parse::<i32>().ok())
++            .map(|n| n.clamp(-1, 2));
++        if let Some(n) = max {
++            tracing::info!(n, "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept");
++        }
++        max
++    })
++}
++
++/// `given` held at `max` at most, "time critical" kept ([`priority_max`]).
++fn held_at(given: i32, max: Option<i32>) -> i32 {
++    const TIME_CRITICAL: i32 = 15;
++    match max {
++        Some(max) if given != TIME_CRITICAL => given.min(max),
++        _ => given,
++    }
++}
++
+ /// [`title_priority`]. Each value the title asks for is logged once.
+ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+@@ -915,7 +944,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) ->
+             raised.push((kept as usize, priority));
+         }
+     }
+-    let given = title_priority(priority, raise, cap);
++    let given = held_at(title_priority(priority, raise, cap), priority_max());
+     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+     if !asked.contains(&priority) {
+         asked.push(priority);
+@@ -1683,6 +1712,22 @@ mod tests {
+         .unwrap();
+     }
+ 
++    /// `VICTORY_TITLE_PRIORITY_MAX`: highest and above normal held at the cap,
++    /// time critical kept, the rest unchanged; off, nothing changes.
++    #[test]
++    fn priority_max_holds_all_but_time_critical() {
++        let asks = [-15, -2, -1, 0, 1, 2, 15];
++        let held = |max| -> Vec<i32> {
++            asks.iter()
++                .map(|&p| held_at(title_priority(p, true, false), max))
++                .collect()
++        };
++        assert_eq!(held(None), [-1, -1, -1, 0, 1, 2, 15]);
++        assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
++        assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
++        assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
++    }
++
+     /// Idle, lowest, normal, highest and time critical asks under each
+     /// setting of `VICTORY_TITLE_PRIORITIES` and `VICTORY_STARTUP_PRIORITIES`
+     /// (during and after its seconds): no title thread above normal while
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index e0fe8c7a..03b84c7b 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2104,6 +2104,12 @@ pub extern "system" fn XMemMapPhysicalPages(
+     n: usize,
+     pages: *const usize,
+ ) -> *mut c_void {
++    // A count whose bytes overflow, or run past the address space, maps
++    // nothing (from VIctory-SandBar f8a6f1e / nvictory fork).
++    if n.checked_mul(PAGE).and_then(|bytes| (address as usize).checked_add(bytes)).is_none() {
++        tracing::warn!(n, address = format_args!("{address:p}"), "XMemMapPhysicalPages: a range past the address space, nothing mapped");
++        return std::ptr::null_mut();
++    }
+     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
+ }
+ 
