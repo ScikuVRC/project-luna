@@ -2,10 +2,25 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04, `v2026.12.04.03`):** on the heavier save:
-- **Series S native (`x86-64-v3` AVX2/FMA/BMI2):** **27.65 fps 2-walk avg** (Walk 1 **27.72 fps / 28.9 med (34.9 ms) / 36.8 max / 28.3% ≥30 fps**, Walk 2 **27.57 fps / 27.9 med / 36.6% ≥30 fps**, **32.5% of seconds ≥30 fps** — 2.2× baseline, `0 errors`); `victory-submit` down to an all-time record **24.2–24.8 ms**, `thin` recording time cut **-37%** (`132.4 → 83.0 ms`), peak **40.5 fps native**.
+**Status (2026-12-04, `v2026.12.04.04`):** on the heavier save:
+- **Series S native (`PGO + x86-64-v3` AVX2/FMA/BMI2):** **28.4 fps official route avg** (`4,003 frames` / `141 s`, **35.0 ms median**, **33% of seconds ≤ 33.4 ms**, `submit 28.9 ms`, `preparing 27.3 ms`, `translate_cpu 142.8 ms`, `max 35.7 fps`, `0 errors`) — up **+0.75 fps** over `v2026.12.04.03` (`27.65 fps`), **+4.6 fps** over the 2026-12-03 baseline (`23.8 fps`), and **-19.5 ms/frame** `VICTORY_THIN` CPU vs. non-PGO `x86-64-v3`.
 - **Series X 1440p native:** **24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline.
-- Both **`Luna.exe`** (`D3DB0AD39DD9CCAC`) and **`Luna-16GB.exe`** (`370887C6CFAECFCF`) are now compiled for **`x86-64-v3` (AVX2/FMA/BMI2)** and include off-thread GPU retirement sweeping (`VICTORY_SWEEP_OFF_THREAD=1`), per-recording root-argument skip (`VICTORY_ROOT_ARG_SKIP=1`), `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30`, `shadow.rs` negative-cached lookups, batched `CopyDescriptors` (`CopyBatch`), lock-free `Shadow::has_before` + `HostHeap::kept_raw`, async Opus audio offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163 fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+- Both **`Luna.exe`** (`EBAF7256D6C02A95`) and **`Luna-16GB.exe`** (`4EB6D8A61CAA7141`) are built with **LLVM PGO (1.12 trillion profiled block counts) + `x86-64-v3`**, and include thread-local BC6H/BC7 history ring reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe fix (`Darner #177`), off-thread retirement sweeping (`VICTORY_SWEEP_OFF_THREAD=1`), per-recording root-argument skip (`VICTORY_ROOT_ARG_SKIP=1`), `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30`, lock-free fast paths, `CopyBatch`, async Opus offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-04 (Part 4): LLVM PGO + `x86-64-v3`, `bcpack` history reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe (`Darner #177`) & AMD uProf audit
+
+1. **AMD uProf 60 s A/B (`VICTORY_GUARD_HOT=500` rejected):**
+   - Tested `VICTORY_GUARD_HOT=500` (from `ReVIctory aadf2cc3`) with AMD uProf attached: **hard reject** (`26.43 → 10.03 fps`; `refreshes` jumped `13.8 → 58.2 ms` as `vcruntime140!memcpy` tripled `18.93 → 58.93 CPU-s` and `victory_safe_copy_at` quadrupled `8.69 → 35.06 CPU-s`).
+   - Symbolicated baseline uProf Top Rust hotspots: `Luna.exe` (`278.7 CPU-s` #1 module), led by `draw::State::tables` (`5.00 s`), `shadow::lookup_buffer` (`3.50 s`), `Shadow::refresh` (`2.17 s`), and `mi_malloc_aligned` (`2.14 s`).
+2. **LLVM PGO + `x86-64-v3` (100% shader-cache compatible):**
+   - Instrumented build trained on real Series S gameplay (`45.8 MB` `.profraw`, **1.12 trillion** executed block counts across 22,000 functions, including indirect-call value profiling).
+   - Paired same-session 1 s route benchmark: **+1.33 fps (+5.3%) avg**, **+1.6 fps median**, **+2.0 fps p10**, **`thin` CPU -10.8 ms/frame** (`162.3 → 151.5 ms`).
+3. **Cache-compatible upstream ports:**
+   - **Darner `bfc8c50` (`crates/victory-formats/src/bcpack.rs`):** reuses thread-local `BC7_HISTORY` (~21.5 KiB) and `BC6_HISTORY` (~11 KiB) rings across DirectStorage decode calls, eliminating per-texture heap alloc/zero-init (85/85 `victory-formats` tests pass).
+   - **Darner `#177` (`host.rs`, `queue.rs`, `streamline/probe/fg.rs`):** adds `PresentComposition` with explicit `DXGI_FORMAT_R8G8B8A8_UNORM` output format so the combined DLSS Frame Generation probe passes validation on cards that reject FP16 back buffers.
+4. **Final verification (`Luna.exe` `EBAF7256D6C02A95`, Series S native, 140 s heavy save, `VICTORY_SKIP_BINK=1`, 0 errors):**
+   - **Official `run-test.ps1`:** **28.4 fps** (`4,003 frames` / `141 s`), **35.0 ms median**, **33% of seconds ≤ 33.4 ms**, `preparing 27.3 ms`, `submit 28.9 ms`, `translate_cpu 142.8 ms` (-19.5 ms/frame vs. non-PGO `v3`), `gpu_idle 6.3 ms`, `crashed=false`.
+5. Patch: `patches/luna-2026-12-04-pgo-bcpack-fgprobe.patch`.
 
 ## 2026-12-04 (Part 3): Off-thread retirement sweeper, root-argument dedup & `x86-64-v3` (AVX2) build
 

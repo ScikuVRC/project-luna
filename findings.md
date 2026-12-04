@@ -7,7 +7,7 @@ The short version of [progress.md](progress.md). Numbers are from the test machi
 | Profile | fps | Median | Min / Max | Submit thread | GPU busy |
 | --- | --- | --- | --- | --- | --- |
 | Series S, native (heavier save, 2026-12-03) | 23.8 | 43.5 ms | — | ~34 ms | 24.4 ms |
-| **Series S, native (`Luna.exe` `v2026.12.04.03`, `x86-64-v3`)** | **27.7** (2-walk avg; **32.5% ≥30 fps**) | **35.4 ms** (28.4 fps) | **20.4 / 40.5** | **24.2–24.8 ms** | **23.4–25.0 ms** |
+| **Series S, native (`Luna.exe` `v2026.12.04.04`, `PGO + x86-64-v3`)** | **28.4** (**33% ≤ 33.4 ms**) | **35.0 ms** (28.6 fps) | **15.8 / 35.7** | **28.9 ms** (`thin 142.8 ms`) | **26.1 ms** |
 | Series X 1440p, native (same save, baseline) | 21.7 | 21.9 fps | 11.4 / 27.3 | 39.6 ms | 36.6 ms |
 | **Series X 1440p, native (`Luna.exe` 2026-12-04)** | **24.4** | **24.4 fps** | **17.3 / 29.7** | **34.1 ms** | **34.0 ms** |
 
