@@ -59,6 +59,23 @@ lew suggested making textures smaller before they reach the card, to save VRAM. 
 - fps: no change beyond noise.
 - **Little VRAM saved on a 16 GB card**, because the texture queue fills the card up to its budget line either way; the room freed goes to keeping more textures. The switch is for cards with less memory, where it means fewer textures waiting for room.
 
+### CPU profile with names (2026-12-03, night)
+
+Two AMD uProf walks of today's build (23.4 and 23.8 fps): one of 60 s for hotspots, one of 40 s with call stacks. Microsoft's public symbols named the Windows and D3D12 parts; the NVIDIA driver (about 10%) has none.
+
+Where the time goes (CPU-seconds in 60 s): our layer 39%, the game's code 30%, the NVIDIA driver 10%, the Windows kernel 8%, D3D12 5%. The five command-list threads are the busiest (57% each), then the submitting thread (52%).
+
+| CPU-seconds in 60 s | What | Found to come from |
+| --- | --- | --- |
+| 13.8 | `memcpy` | mostly the GPU side's reads of the game's memory (`xmem::soft_read`), and sending buffers up |
+| 13.5 | kernel `MiUnlockWorkingSetShared` | Windows' lock on the process's memory map: page faults, protection changes, write-watch queries |
+| 12.0 | D3D12 `AddRef` | 98% from one place: `HostHeap::keep_ref`, cloning a resource pointer into a descriptor slot; called from `make_listed`, `constant_at_with_base` and `raw_at` |
+| about 28 | per-draw work | descriptor tables, finding a draw's buffer copy, keeping heap records |
+| about 17.6 | texture decoding | zlib and BCPack, off the critical path |
+
+- **`AddRef` is the cheapest fix found so far.** Raising a reference count should cost nothing; 12 s means several list threads are fighting over the same objects' counts. Keeping one reference per heap for each distinct resource, rather than one per slot, would remove it.
+- **Kernel time could not be traced to callers**: uProf takes user-space stacks only. That needs an xperf trace with kernel stacks.
+
 ## 2026-12-03: renamed, Series X, and lew's tree compared
 
 **Renamed.** The test exes are `Scarlet\luna*.exe`; `luna-classes.exe` is the current stable build (sha256 `FBB6B54F...`, built from v2026.11.30.03 plus our changes). The launch scripts look for `luna.exe` first. A check run of the renamed setup passed: gameplay reached after 87 s, 140 s walk with no crash.
