@@ -2,7 +2,36 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04):** on the heavier save: **Series X 1440p native 24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline by combining per-recording `HostHeap::keep_ref` deduplication (`VICTORY_KEEP_PER_LIST=1`) with Darner's title thread priority cap (`VICTORY_TITLE_PRIORITY_MAX=0`). Both are now on by default in **`Luna.exe`** (`66E2EFD5EF035816`) and **`Luna-16GB.exe`** (`8FCA29AFE030865A`), alongside automatic hardware tuning (`autotune.rs`), the new **Project Luna Neon F3 HUD**, and ported SandBar/Darner fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+**Status (2026-12-04, `v2026.12.04.02`):** on the heavier save:
+- **Series S native:** **28.83 fps 2-walk avg** (Walk 1 **29.15 fps / 33.8 ms median / 37.1 max**, Walk 2 **28.51 fps**, final promoted `Luna.exe` verification **27.19 fps / 22% ≥30 fps, 0 errors**) — up **+3.4 to +5.0 fps** from the 2026-12-03 Series S baseline (23.8 fps), with `victory-submit` down to **25.9–29.9 ms** and GPU at **23.4–27.3 ms**.
+- **Series X 1440p native:** **24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline.
+- Both **`Luna.exe`** (`0B74DEB5B4F0CA50`) and **`Luna-16GB.exe`** (`AA383C661060F7FB`) now include `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30` in Auto-Tune, `shadow.rs` negative-cached lookups, batched `CopyDescriptors` (`CopyBatch`), lock-free `Shadow::has_before` + `HostHeap::kept_raw`, async Opus audio offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163 fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-04 (Part 2): `SUBMIT_SPLIT=1`, `WIDE_SPIN=30`, lock-free fast paths, `CopyBatch`, Darner #192/#163 & async Opus offload
+
+1. **Buffer lookup + negative caching (`shadow.rs`):** cached `class_max`/`class_min` arrays on `Buffers`, added negative caching (`FoundHit::Miss`) in the 4,096-slot `FOUND` cache, and skipped `fence(SeqCst)` on misses. `Buffers::find()` vanished completely from uProf Top 10 (>10 CPU-s/60 s saved).
+2. **Batched `CopyDescriptors` (`CopyBatch` in `descriptor/host.rs`, `draw.rs`):** 64-entry stack batch flushing main + twin descriptors in one `CopyDescriptors` call per table. `State::tables()` dropped `22.36 s → 19.21 s` (-3.1 CPU-s/60 s).
+3. **Submitting-thread offload & worker spin (`VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30` in Auto-Tune):**
+   - `VICTORY_SUBMIT_SPLIT=1` alone (without `ASK_FIRST=1`) moved **~4.9–5.4 ms/frame** (`card_record` + `ExecuteCommandLists`) off `victory-submit` onto `victory-send` with only `0.3 ms` wait.
+   - Adding `VICTORY_WIDE_SPIN=30` avoids 50+ µs worker wakeup latency across ~95 refresh bursts/frame.
+   - **Series S native (140 s walks, 0 errors):**
+
+| Series S native config | Avg FPS | Median | p10 | Min / Max | ≥30 FPS | `victory-submit` | `victory-send` | GPU |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 2026-12-03 baseline | 23.80 | 23.0 | — | — | — | ~34.0 ms | — | 24.4 ms |
+| `Luna-batch.exe` (2-walk avg) | 26.27 | 27.0 | 22.9 | 13.6 / 31.7 | 10.2% | 31.4 ms | — | 23.7 ms |
+| `+ SUBMIT_SPLIT=1` (2-walk avg) | 27.71 | 28.2 | 23.3 | 21.0 / 34.9 | 28.1% | 28.5 ms | 4.4 ms | 24.7 ms |
+| **`+ SUBMIT_SPLIT=1 + WIDE_SPIN=30` (2-walk avg)** | **28.83** | **29.2 (33.8 ms)** | **24.7** | **22.7 / 37.1** | **29.3%** | **28.3 ms** | **4.4 ms** | **23.4 ms** |
+| Final `Luna.exe` (`0B74DEB5B4F0CA50`) verification | 27.19 | 27.3 | 23.4 | 21.0 / 32.7 | 22.0% | 29.9 ms | 5.4 ms | 27.3 ms |
+
+4. **Lock-free fast paths (`Shadow::has_before` + `HostHeap::kept_raw`):**
+   - `Shadow::has_before` (`AtomicBool`) skips ~8,600 `before_me.lock()` acquisitions/frame in `Shadow::forward` (`Shadow::refresh` dropped `2.44 → 1.88 CPU-s` in 60 s uProf, -23%).
+   - `HostHeap::kept_raw` (`Box<[AtomicUsize]>`) makes unchanged slots in `keep`/`keep_ref` and empty dynamic slots in `take_kept` lock-free (`HostHeap::keep` vanished from uProf Top 10; `ntdll` lock overhead dropped `8.11 → 7.10 CPU-s`).
+5. **Upstream ports:**
+   - **Darner #192** (`pipeline/library.rs`): skips stale legacy root `host-pipelines.bin` / `.next.bin` from older translators (`VICTORY_LIBRARY_KEEP_OLD=1` keeps old).
+   - **Darner #163** (`descriptor.rs`): mirrors descriptor records crossing a 4 KiB watch-page boundary (`sync_record_parts`); cut descriptor sync bytes read from `32.4 → 14.8 MB/frame` and `making` by 20%.
+   - **ReVIctory `71de60b` (`apu.rs`):** async Opus decoding + conversion on 4 dedicated worker threads (`VICTORY_APU_ASYNC=1`, 14/14 unit tests pass, 0 errors in 140 s walk + uProf). `dsp.rs` stays synchronous (async DSP raced on `XDspDeactivate` / `XDSP_E_PENDING_RESULTS`).
+6. Patch: `patches/luna-2026-12-04-submit-split-lockfree-apu.patch`.
 
 ## 2026-12-04: `keep_ref` deduplication, title priority cap, Auto-Tune & Neon F3 HUD
 
