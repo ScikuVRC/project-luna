@@ -2,10 +2,29 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04, `v2026.12.04.02`):** on the heavier save:
-- **Series S native:** **28.83 fps 2-walk avg** (Walk 1 **29.15 fps / 33.8 ms median / 37.1 max**, Walk 2 **28.51 fps**, final promoted `Luna.exe` verification **27.19 fps / 22% ≥30 fps, 0 errors**) — up **+3.4 to +5.0 fps** from the 2026-12-03 Series S baseline (23.8 fps), with `victory-submit` down to **25.9–29.9 ms** and GPU at **23.4–27.3 ms**.
+**Status (2026-12-04, `v2026.12.04.03`):** on the heavier save:
+- **Series S native (`x86-64-v3` AVX2/FMA/BMI2):** **27.65 fps 2-walk avg** (Walk 1 **27.72 fps / 28.9 med (34.9 ms) / 36.8 max / 28.3% ≥30 fps**, Walk 2 **27.57 fps / 27.9 med / 36.6% ≥30 fps**, **32.5% of seconds ≥30 fps** — 2.2× baseline, `0 errors`); `victory-submit` down to an all-time record **24.2–24.8 ms**, `thin` recording time cut **-37%** (`132.4 → 83.0 ms`), peak **40.5 fps native**.
 - **Series X 1440p native:** **24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline.
-- Both **`Luna.exe`** (`0B74DEB5B4F0CA50`) and **`Luna-16GB.exe`** (`AA383C661060F7FB`) now include `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30` in Auto-Tune, `shadow.rs` negative-cached lookups, batched `CopyDescriptors` (`CopyBatch`), lock-free `Shadow::has_before` + `HostHeap::kept_raw`, async Opus audio offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163 fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+- Both **`Luna.exe`** (`D3DB0AD39DD9CCAC`) and **`Luna-16GB.exe`** (`370887C6CFAECFCF`) are now compiled for **`x86-64-v3` (AVX2/FMA/BMI2)** and include off-thread GPU retirement sweeping (`VICTORY_SWEEP_OFF_THREAD=1`), per-recording root-argument skip (`VICTORY_ROOT_ARG_SKIP=1`), `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30`, `shadow.rs` negative-cached lookups, batched `CopyDescriptors` (`CopyBatch`), lock-free `Shadow::has_before` + `HostHeap::kept_raw`, async Opus audio offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163 fixes. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-04 (Part 3): Off-thread retirement sweeper, root-argument dedup & `x86-64-v3` (AVX2) build
+
+1. **Off-thread GPU retirement sweeper (`VICTORY_SWEEP_OFF_THREAD=1`, ported from `victory-xiaohu v2.1`, `crates/victory-gpu/src/host/sweeper.rs`):**
+   - Moves post-present GPU fence retirement and resource dropping off `victory-submit` onto a dedicated background thread (`victory-sweep`), enabled by default in Auto-Tune.
+2. **Per-recording root-argument deduplication (`VICTORY_ROOT_ARG_SKIP=1`, ported from `victory-xiaohu v2.1`, `crates/victory-gpu/src/root_args.rs`, `draw.rs`, `host.rs`):**
+   - Tracks a per-recording epoch on `HostList::reset()` and skips redundant `SetGraphicsRootDescriptorTable` / `SetGraphicsRootConstantBufferView` / `SetGraphicsRoot32BitConstants` calls when the slot already holds the same handle/GPU-VA/constants (`1,227–2,193` skipped D3D12 calls/frame). Enabled by default in Auto-Tune.
+   - All 15/15 unit tests (`host::sweeper`, `root_args`, `draw::zero_alloc_tests`, `autotune`) pass.
+3. **`x86-64-v3` (AVX2 / FMA / BMI2) release build (`RUSTFLAGS="-C target-cpu=x86-64-v3"`):**
+   - Auto-vectorizes hot descriptor/buffer scan loops and shadow refreshes without touching the shader translator or invalidating existing shader caches (requires any Haswell / Zen 1+ CPU from 2013+).
+4. **Series S native (140 s walks, `VICTORY_SKIP_BINK=1`, 0 errors):**
+
+| Series S native build | Avg FPS | Median | p10 | Min / Max | ≥30 FPS | `victory-submit` | `thin` |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `v2026.12.04.02` (`Luna.exe`) | 27.19 | 27.3 | 23.4 | 21.0 / 32.7 | 22.0% | 29.9 ms | 132.4 ms |
+| `+ SWEEP_OFF_THREAD + ROOT_ARG_SKIP` (baseline ISA, 2-walk avg) | 26.86 | 26.9 | 23.4 | 19.3 / **40.5** | 14.8% | **24.2–24.8 ms** | **83.0–84.7 ms** |
+| **`+ x86-64-v3` (AVX2/FMA/BMI2, `v2026.12.04.03`, 2-walk avg)** | **27.65** | **28.4 (35.4 ms)** | **23.6** | **20.4 / 36.8** | **32.5%** | **~24.5 ms** | **~83 ms** |
+
+5. Patch: `patches/luna-2026-12-04-sweeper-rootargs-avx2.patch`.
 
 ## 2026-12-04 (Part 2): `SUBMIT_SPLIT=1`, `WIDE_SPIN=30`, lock-free fast paths, `CopyBatch`, Darner #192/#163 & async Opus offload
 
