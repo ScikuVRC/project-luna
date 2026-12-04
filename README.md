@@ -21,6 +21,10 @@ You are welcome to use this work: download a build from [Releases](https://githu
 
 **Use it at your own risk. We are not responsible** for anything that happens from using this work or any build made from it: crashes, lost or damaged saves, hardware problems, account or platform action, or anything else. It is provided as is, with no warranty of any kind (GPL-3.0, sections 15 and 16). Back up your saves first.
 
+## Progress
+
+<p align="center"><img src="assets/all-runs.svg" alt="Project Luna — All Recorded Runs (log scale)" width="100%"></p>
+
 ## Where to start
 
 | File | Contents |
