@@ -17,7 +17,7 @@ The work builds on open-source GPL-3.0 software, and the patches here are under 
 
 ## Using it
 
-You are welcome to use this work: download a build from [Releases](https://github.com/ScikuVRC/project-luna/releases) (`Luna.exe`, or `Luna-16GB.exe`, which holds the game's RAM to 16 GB), build the patches yourself, run the scripts, try the settings. You need your own legally owned copy of the game, dumped from your own console. The release notes say how to start.
+You are welcome to use this work: download `luna.exe` from [Releases](https://github.com/ScikuVRC/project-luna/releases), build the patches yourself, run the scripts, try the settings. You need your own legally owned copy of the game, dumped from your own console. The release notes say how to start.
 
 **Use it at your own risk. We are not responsible** for anything that happens from using this work or any build made from it: crashes, lost or damaged saves, hardware problems, account or platform action, or anything else. It is provided as is, with no warranty of any kind (GPL-3.0, sections 15 and 16). Back up your saves first.
 

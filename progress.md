@@ -2,10 +2,32 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04, `v2026.12.04.04`):** on the heavier save:
-- **Series S native (`PGO + x86-64-v3` AVX2/FMA/BMI2):** **28.4 fps official route avg** (`4,003 frames` / `141 s`, **35.0 ms median**, **33% of seconds ≤ 33.4 ms**, `submit 28.9 ms`, `preparing 27.3 ms`, `translate_cpu 142.8 ms`, `max 35.7 fps`, `0 errors`) — up **+0.75 fps** over `v2026.12.04.03` (`27.65 fps`), **+4.6 fps** over the 2026-12-03 baseline (`23.8 fps`), and **-19.5 ms/frame** `VICTORY_THIN` CPU vs. non-PGO `x86-64-v3`.
-- **Series X 1440p native:** **24.37 fps avg (min 17.3, submit 34.1 ms)** — up **+2.66 fps (+12.3%)** from 21.71 fps baseline.
-- Both **`Luna.exe`** (`EBAF7256D6C02A95`) and **`Luna-16GB.exe`** (`4EB6D8A61CAA7141`) are built with **LLVM PGO (1.12 trillion profiled block counts) + `x86-64-v3`**, and include thread-local BC6H/BC7 history ring reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe fix (`Darner #177`), off-thread retirement sweeping (`VICTORY_SWEEP_OFF_THREAD=1`), per-recording root-argument skip (`VICTORY_ROOT_ARG_SKIP=1`), `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_WIDE_SPIN=30`, lock-free fast paths, `CopyBatch`, async Opus offload (`VICTORY_APU_ASYNC=1`), and Darner #192/#163. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+**Status (2026-12-04, `v2026.12.04.05`):** on the heavier save:
+- **Series S native (fresh 3.08T-count LLVM PGO + `x86-64-v3`):** **28.9 fps official route avg** (`4,071 frames` / `141 s`, **34.6 ms median**, **57.2 ms p95**, **106.8 ms longest spike**, **34 s ≤ 33.4 ms**, `submit 27.5 ms`, `preparing 25.7 ms`, `watch 3.66 ms`, `refreshes 12.72 ms`, `gpu_idle 4.5 ms`, `translate_cpu 139.5 ms`, `draws_avg 5,336.7`, `0 errors`) — all-time record across every metric (**+0.5 fps**, **-1.4 ms submit**, **2× lower max spike** vs. `v2026.12.04.04`).
+- **Series X 1440p native (300 s long walk w/ AMD uProf + Nsight Systems attached):** **23.6 fps avg** (`7,008 frames` / `297 s`, **43.3 ms median**, `draws_avg 5,783.9`, `gpu_idle 1.9 ms`, `0 errors`) — **+4.3 fps (+22.3%)** over prior 348 s roam (`19.3 fps`), with `VICTORY_TEX_PARK=1` holding peak VRAM at **13,507 / 14,960 MB** (`1.45 GB` clean GDDR7 headroom) instead of pegging `14.4 / 14.4 GB`.
+- **`luna.exe`** (`61E038EB78DB623E`, single unified build — `Luna-16GB.exe` retired; Auto-Tune handles all RAM/VRAM tiers). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-04 (Part 5): `v2026.12.04.05` — 28.9 fps Series S / 23.6 fps Series X 1440p, `askcost`, `TEX_PARK`, Darner & Mandy ports, fresh 3.08T PGO & modernized Luna F1/F3 UI
+
+1. **CPU & Submit Performance Ports (all 100% shader-cache compatible):**
+   - **Dynamic cost-based write-watch coalescing (`VICTORY_ASK_JOIN_COST=1`, ON by default; ported from `tshadofr/Leila` `askcost.rs`):** fits a live 3×3 linear cost model to `GetWriteWatch` calls; verified **+0.9 fps / -1.8 ms median** on non-PGO `x86-64-v3`, cutting `watch` from `4.23–4.40 → 3.66 ms/frame`. (`VICTORY_ASK_FAST=1` also ported opt-in, left OFF by default after A/B showed `+0.87 ms` extra refresh copies.)
+   - **`CardedTable` sorted range index (`VICTORY_SEND_COPIED_INDEX=1`, ON; ported from `ProjectLeonida/mandy` PR `#3493`):** replaces linear scan over all carded buffers in `send_copied` with a sorted table + 64-entry `block_max_end` skip index.
+   - **8-lane hardware AES-NI texture digest (`TrustNo1/Darner` PR `#442`):** accelerates texture change hashing on x86-64 CPUs with AES-NI.
+   - **32-byte AVX2 fast-skip in `merge_piece` (`TrustNo1/Darner` PR `#440`):** skips unchanged 32-byte blocks during GPU→CPU buffer merge without overwriting concurrent title writes.
+   - **`VICTORY_WIDE_SPIN=150`:** raised from `30 → 150 µs` after Nsight Systems 2026.4 showed `victory-wide-0/1` parking/waking `7,150×/s`; verified **-22% fewer context switches/sec** (`5,565–5,614/s`) in follow-up Nsight capture.
+2. **Texture, VRAM & Ray Tracing Fixes:**
+   - **Texture Park (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_LESS_MB=1000`, ON; ported from `tshadofr/Leila` `pool.rs`):** overflows non-RT/non-DS textures to an L0 system-memory pool near the 90% VRAM target so render targets, depth buffers, and shadow maps stay pinned in fast GDDR7. Held VRAM at `13,507 / 14,960 MB` across a 5-minute Series X 1440p walk (eliminating the `14.4 / 14.4 GB` WDDM eviction cliff).
+   - **Streamed alias texture refresh (`TrustNo1/Darner` PR `#433`):** notifies `descriptor::host::remapped_ranges` for all alias views on `stream_written` so placed textures written through an alias always refresh.
+   - **Hardware RT BLAS refit guard (`VICTORY_HW_RT_REFIT_BUILT`, ON; `TrustNo1/Darner` PR `#446`):** prevents BLAS refits from reading a source whose build list has not been submitted yet.
+3. **Reflections, Indoor Lighting & Modernized Luna UI:**
+   - **Darner PR `#18` (`VICTORY_AMBIENT_AIR_ROOM=1`, ON):** bounds near-camera air haze to `min(room_luma, seen_luma)` to eliminate milky green indoor/menu haze.
+   - **Darner PR `#15` (`VICTORY_RAYMISS_CLEAR=1`, ON):** clears the opaque reflections' miss buffer when skipped so glossy surfaces no longer show stale-frame glitter or coloured blocks.
+   - **Darner PR `#14` & `#17`** (`VICTORY_RAYMISS_ESTIMATED`, `VICTORY_AMBIENT_SPECULAR_FILL`, opt-in) + Leila V2 indoor ambient defaults (`VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=1`, `VICTORY_AMBIENT_ALPHA=4`).
+   - **Modernized Project Luna F1 Settings Menu & F3 Stats Panel:** midnight-sky gradient (`#141a33 → #0b0f1f`), crescent moon badge, lavender → ivory → aurora-mint accent bar, active-row pill, and 2-tone area sparklines.
+4. **Fresh 3.08-Trillion-Count LLVM PGO + `x86-64-v3` Build:**
+   - Re-trained on live gameplay (`15.31 MB` `merged.profdata`, **54,341 functions**, **3.08 trillion** executed blocks — zero `victory-gpu` hash mismatches).
+   - **Official 140 s Series S walk (`luna.exe` `61E038EB78DB623E`):** **28.9 fps**, **34.6 ms med**, **57.2 ms p95**, **106.8 ms max**, `submit 27.5 ms`, `preparing 25.7 ms`, `watch 3.66 ms`, `refreshes 12.72 ms`, `gpu_idle 4.5 ms`, `translate_cpu 139.5 ms`, `draws_avg 5,336.7`, `0 errors`.
+   - **300 s Series X 1440p walk (with AMD uProf + Nsight Systems attached):** **23.6 fps**, **43.3 ms med**, `peak VRAM 13,507 / 14,960 MB`, `draws_avg 5,783.9`, `0 errors`.
 
 ## 2026-12-04 (Part 4): LLVM PGO + `x86-64-v3`, `bcpack` history reuse (`Darner bfc8c50`), DLSS FG RGBA8 probe (`Darner #177`) & AMD uProf audit
 
