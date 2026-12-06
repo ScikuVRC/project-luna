@@ -2,10 +2,30 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-04, `v2026.12.04.05`):** on the heavier save:
-- **Series S native (fresh 3.08T-count LLVM PGO + `x86-64-v3`):** **28.9 fps official route avg** (`4,071 frames` / `141 s`, **34.6 ms median**, **57.2 ms p95**, **106.8 ms longest spike**, **34 s ≤ 33.4 ms**, `submit 27.5 ms`, `preparing 25.7 ms`, `watch 3.66 ms`, `refreshes 12.72 ms`, `gpu_idle 4.5 ms`, `translate_cpu 139.5 ms`, `draws_avg 5,336.7`, `0 errors`) — all-time record across every metric (**+0.5 fps**, **-1.4 ms submit**, **2× lower max spike** vs. `v2026.12.04.04`).
-- **Series X 1440p native (300 s long walk w/ AMD uProf + Nsight Systems attached):** **23.6 fps avg** (`7,008 frames` / `297 s`, **43.3 ms median**, `draws_avg 5,783.9`, `gpu_idle 1.9 ms`, `0 errors`) — **+4.3 fps (+22.3%)** over prior 348 s roam (`19.3 fps`), with `VICTORY_TEX_PARK=1` holding peak VRAM at **13,507 / 14,960 MB** (`1.45 GB` clean GDDR7 headroom) instead of pegging `14.4 / 14.4 GB`.
-- **`luna.exe`** (`61E038EB78DB623E`, single unified build — `Luna-16GB.exe` retired; Auto-Tune handles all RAM/VRAM tiers). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+**Status (2026-12-06, `v2026.12.06.09`):** on the heavier save (Native 1440p, NO DLSS, NO FrameGen):
+- **Series X 1440p Native + HW RT ON (Fat-LTO `znver3` + fresh Live PGO):** **22.0 fps avg** (`1,383 frames` / `63 s`, **45.5 ms median**, **55.7 ms p95 typical**, **81.7 ms p95 worst 10%**, `preparing 17.8 ms`, `submit 19.3 ms`, `translate_cpu 149.6 ms`, `gpu_idle 1.4 ms`, `draws_avg 5,853.2`, `0 crashes`) — **+2.6 fps (+13.4%)**, **-5.4 ms median**, **-13.4 ms p95 typical (-19.4%)**, **-7.5 ms preparing (-29.6%)**, **-7.6 ms submit (-28.3%)** vs. prior baseline (`19.4 fps` / `50.9 ms` med / `69.1 ms` p95).
+- **New in-game Shader & Pipeline Compilation Bar (`CompileBar`):** bottom-center live progress bars for both shader translation and host pipeline compilation with completed/queued counts, throughput (`/s`), and wave-local ETA (`~XXs` / `~Xm XXs`). Auto-hides 2.5 s after completion with zero idle GPU/CPU cost (`VICTORY_COMPILE_BAR=0` disables).
+- **`luna.exe`** (`5D2FC580EF26B1D8`, Fat-LTO `znver3` + Live PGO). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-06: `v2026.12.06.09` — Clean-Room CPU/GPU Layers 1–7, DXR GPU Layer, In-Game Shader & Pipeline Progress Bars & Fresh Fat-LTO PGO
+
+1. **CPU & Submission Architecture (Layers 1–7, 100% clean-room):**
+   - **Quiet Shadow Hardware Tripwire (`VICTORY_QUIET_TRIPWIRE=1`, `quiet.rs`):** arms quiet private shadows with `PAGE_READONLY` and fast-skips 16 MiB `GUARDED` buckets via write-epoch tracking. Hardened `arm` / `on_write_fault` / `disarm_range` to hold `PAGES.write()` across `VirtualProtect` with a 32-entry recent-disarm ring + `VirtualQuery` retry check, eliminating concurrent multi-thread fault races (`5/5` `quiet` unit tests pass, `0` crashes).
+   - **Multi-Frame Descriptor Cache & Range-Scoped Invalidation (`VICTORY_FRAME_LIST_VIEWS=120`, `descriptor/host.rs`, `draw.rs`, `resource.rs`):** expanded `ListViews` staging slab `65,536 → 262,144` slots, added 32-entry range-scoped invalidation ring (`0.06–0.09` full clears/f, `81.6–82.4%` hit rate), batched thread-local stats, hoisted `(frame, inval_gen)` once per draw, single-lookup `with_listed_into`, and draw-wide `CopyBatch`.
+   - **Prelude Recording Offload (`VICTORY_PRELUDE_SEND=1`):** offloads prelude command recording onto `victory-send` (`-4 to -6 ms` off the submitting thread).
+   - **Narrowed Enhanced Barriers (`VICTORY_NARROW_BARRIERS=1`, ON by default):** narrows ~820–850 enhanced barrier groups/f + ~44 placed-copy barriers/f down to `2.0` global barriers/f.
+   - **HW RT VRAM Headroom Trim (`resource.rs`, `VICTORY_LARGE_TEXTURE_FIRST=1`):** automatically trims `VICTORY_TEXTURE_SOFT_MB` by `-800 MB` (floor `2,000 MB`) when `VICTORY_HW_RT=1` is active so RT acceleration structures never push GDDR7 over budget (`13,754 / 14,929 MB`, `~1.2 GB` headroom, 100% visual fidelity).
+2. **Clean-Room DXR GPU Layer (`hwrt.rs`):**
+   - **Static BLAS `PREFER_FAST_TRACE`:** promotes non-`ALLOW_UPDATE` static BLASes to `PREFER_FAST_TRACE` (clearing `PREFER_FAST_BUILD`) for tighter BVH traversal on every `RayQuery` pass.
+   - **Vectorized `copy_vb` (`SANITIZE_HLSL`):** replaces 3× scalar `Load` with `Load3` / `Load2` across ~360 dynamic VB sanitize dispatches/frame.
+   - **Targeted UAV Barriers:** replaces global `pResource = NULL` UAV barriers on small BLAS waves (`<= 16`), pre-remap TLAS `InstanceDescs`, and post-TLAS builds with resource-targeted UAV barriers.
+3. **In-Game Shader & Pipeline Compilation Bars (`host/panel.rs`, `host/font.rs`, `shader_cache.rs`, `pipeline/make.rs`):**
+   - Bottom-center HUD displaying both **SHADERS** (`cached + compiled / total`, active workers, `/s`, ETA) and **PIPELINES** (`built / total`, queued, `/s`, ETA) with colour-coded ASCII progress bars (`YELLOW` while compiling, `GREEN` when `READY`).
+   - Automatically appears during compilation waves, holds `READY` for 2.5 s, and costs zero GPU/CPU work while idle (`VICTORY_COMPILE_BAR=0` disables).
+4. **Fresh Fat-LTO `znver3` + Live PGO Verification (`luna.exe` `5D2FC580EF26B1D8`):**
+   - Trained on live Native 1440p HW RT gameplay (`19` `.profraw` files merged to `16.2 MB` `merged.profdata`, `99.99%` match across the workspace).
+   - **60 s Series X Native 1440p HW RT ON (No DLSS, No FrameGen, `0` crashes):** **22.0 fps**, **45.5 ms median**, **55.7 ms p95 typical**, **81.7 ms p95 worst 10%**, `preparing 17.8 ms`, `submit 19.3 ms`, `translate_cpu 149.6 ms`, `gpu_idle 1.4 ms`, `draws_avg 5,853.2`.
+   - Patch: `patches/luna-2026-12-06-layers-dxr-compilebar.patch`.
 
 ## 2026-12-04 (Part 5): `v2026.12.04.05` — 28.9 fps Series S / 23.6 fps Series X 1440p, `askcost`, `TEX_PARK`, Darner & Mandy ports, fresh 3.08T PGO & modernized Luna F1/F3 UI
 
