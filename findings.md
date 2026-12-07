@@ -120,8 +120,36 @@ lew shared a private tree (GPL-3.0) with permission. It started from an older ba
 - **Changing the protection outside our lock** (`VICTORY_PROTECT_UNLOCKED=1`): no gain (22.1 / 22.9 fps against 22.3). Windows does these changes one at a time per process, so the wait only moved into Windows.
 - **Slow runs:** some walks run at 15-19 fps from start to end (3 of the last ~60). **A slow run makes the same copies at half the speed** (1.9 GB/s against 3.8-4.0 GB/s) for the whole run. Re-protects, the guards' lock, RAM, page faults and start-up are all the same as in normal runs. Being tested: the graphics card's PCIe link (Gen 4 x16 in eight normal walks; no slow walk logged yet).
 
+## Tier 1 Native 1440p HW RT Wins (`VICTORY_TEX_PARK=0` + `VICTORY_SAMPLED_MARKS=0` + `VIctory-SandBar` Fixes, 2026-12-06)
+
+Measured on the Ryzen 7 5800X3D + RTX 5080 (16 GB) at true 100% 2560×1440 Native, HW RT ON, No DLSS, No FG, zero quality loss (30 s heavy-save route):
+
+| Configuration | Route FPS | Median Frame | Draws/frame | Delta vs Baseline |
+|---|---:|---:|---:|---:|
+| Baseline (`SAMPLED_MARKS=1`, `TEX_PARK=1`) | `18.0 fps` | `56.8 ms` | `3,496` | — |
+| + `VICTORY_TEX_PARK=0` (`SAMPLED_MARKS=1`) | **`20.2 fps`** | **`49.4 ms`** | `3,318` | **`+2.2 fps` (`-7.4 ms`)** |
+| + `VICTORY_SAMPLED_MARKS=0` + DXIL `187`/`188` (`TEX_PARK=0`) | **`22.1 fps`** | **`45.3 ms`** | `4,226` | **`+4.1 fps` (`-11.5 ms`)** |
+| Final Fat-LTO build (`SAMPLED_MARKS=0`, `TEX_PARK=0` on 16 GB+ auto-tune, SandBar HW RT fixes) | **`22.5 fps`** | **`43.7 ms`** | **`4,930`** | **`+4.5 fps` (`-13.1 ms`, peak `28.2 fps / 35.5 ms`, 0 crashes)** |
+
+- **`VICTORY_TEX_PARK=0` on 16 GB+ GPUs (`-7.4 ms` / `+2.2 fps`):** `VICTORY_TEX_PARK=1` was overflowing active non-RT textures into L0 system RAM over PCIe once VRAM hit 90% (~13.3 GB), throttling GDDR7 shader fetches over PCIe. Auto-tune now sets `VICTORY_TEX_PARK=0` on `16GB+-VRAM` GPUs while keeping `=1` on `<= 12 GB` cards.
+- **`VICTORY_SAMPLED_MARKS=0` by default (`-4.1 ms` / `+1.9 fps` on top of `TEX_PARK=0`; credit: `VIctory-SandBar` `533eecf` / upstream `0185ab56`):** `VICTORY_SAMPLED_MARKS=1` injected a root UAV (`SLOT_SAMPLED`) + `waveIsFirstLane` + `atomicBinOp` into ~839 pixel shaders even when `VICTORY_SAMPLED_EVICT=0` was off, disabling hardware early-Z / ZCULL across the GBuffer/foliage/terrain long tail. Disabling it restores early-Z with identical visuals.
+- **`VIctory-SandBar` / upstream `VIctory-NVIDIA` fixes landed:**
+  - Fixed DXIL `RayQuery` matrix op swap (`187` = `CANDIDATE_WORLD_TO_OBJ_3X4`, `188` = `COMMITTED_OBJ_TO_WORLD_3X4`, `VIctory-NVIDIA #214`).
+  - Ported TLAS `Arc` clone reuse fix (`7fb56e9` / `a27e063`) and deferred BLAS `Transform3x4` snapshot (`bc5eaf3` / `6a5f7ee`, `VICTORY_HWRT_TX_COPY`).
+  - Verified automatic working-set RAM pinning (`keep_ram_auto`, `b0997d1`) is active.
+- **Diagnostic note on `recomp_mem::on_free` shadow reclamation:** Wiring `on_free` into `shadow::let_go_idle` ran 10+ minutes with 0 crashes, but reclaimed `0 MB` because `LOOSE` windows are 4 MiB slabs shared by dozens of ~200 KiB Heap 0/2 allocations (`~5,400` allocs across `~1,083 MB`), so freeing a single allocation leaves live neighbors in the same 4 MiB slab.
+- **Tier 2 RayQuery audit:** Verified `rayquery.rs` already emits per-site `RAY_FLAG_FORCE_OPAQUE` (when no non-opaque candidate callback exists) plus `SKIP_PROCEDURAL_PRIMITIVES`, and `coalesce_ray_queries` already retains one live `allocateRayQuery` per distinct `constRayFlags`.
+
+## Post-Tier-1 GPU Profile (`VICTORY_CARD_METER_PIPELINES=1`, 2026-12-06)
+
+Profiling the new Fat-LTO build (`SAMPLED_MARKS=0` + `TEX_PARK=0` + DXIL `187`/`188` + SandBar HW RT fixes) on Series X 1440p Native + HW RT ON revealed a major bottleneck shift:
+
+- **Total GPU list time dropped from `41–46 ms` → `32.6 ms` (`28.9–36.1 ms` steady)** — the RTX 5080 is now **under the `33.3 ms` (30 fps) GPU budget** at true 100% 1440p Native with HW RT ON.
+- **Sum of all 1,643 pipelines dropped from `~41.5 ms` → `26.4 ms`** (`1,155` bindings/frame); our upload + compare GPU lists are down to `0.1 ms + 0.1 ms`.
+- **Top remaining GPU pipelines:** `#1 a53a7977fe762268` (`2.41 ms`), `#2 7b2c3c1db2298f44` (`0.87 ms`), `#3 48426bae580a080c` (`0.46 ms`, BLAS/TLAS build window), `#4 2dc364df5d3278b8` (`0.44 ms`), `#5 b8f3f7979d6bbc50` (`0.38 ms`), `#6 8f8dd4e691330c74` (`0.34 ms`).
+- **New primary gap to 30 fps (`43.7 ms → 33.3 ms`):** CPU submission & pipeline bubbles (`preparing_ms: 19.8 ms`, `submit_ms: 21.0 ms`, `victory-send: 8.7 ms`, `1.6 ms` settles on `256 lists in the air`, `gpu_idle_ms: 2.5–6.4 ms`, and `6.2 ms` inter-list GPU bubble between `26.4 ms` shader work and `32.6 ms` list time).
+
 ## Next
 
-1. **Fix DXIL `187`/`188` `RayQuery` matrix swap + add automatic working-set RAM pinning** (credited to `VIctory-SandBar` / upstream `VIctory-NVIDIA` #214).
-2. **Cut Luna's VRAM (`13.5 GB + 4.0 GB` Shared PCIe spill → `< 12 GB`, 0 spill) and CPU prep (`17 ms → ~8–10 ms`)** inside our own codebase via clean-room `recomp_mem::on_free` VRAM reclamation and explicit writer/lifecycle tracking.
-3. **Zero-tradeoff DXIL & GPU barrier wins** for the 24 ms long tail (`~1,662` pipelines).
+1. **Attack the `19.8 ms` CPU prep / `21.0 ms` submit bottleneck** (`8,827` refreshes/frame where `7,995` copy nothing, `4.4 ms` `GetWriteWatch`, `256 lists in the air` settle cap) to eliminate `gpu_idle_ms` and unlock the GPU's `32.6 ms` (~30 fps) pace.
+2. **Trim the `6.2 ms` inter-list GPU bubble** and `~3.7 GB` shared-RAM staging footprint.
