@@ -93,7 +93,7 @@ Each of these was built or switched on and measured against the same baseline. N
   - **GPU hash passes:** `44` → **`23`/frame** (`-47.7%`)
   - **Copyback / relay landing:** `7.3 ms` → **`3.8–4.7 ms`** (`-48%`)
   - **GPU→CPU readbacks skipped:** **`~900/frame` (`75–80 MB/frame`)** + **`+110` GPU-only subrange refreshes/frame**
-- Default-enabled (`VICTORY_RECOMP_READBACK=2`, opt-out with `=0`).
+- **Reverted to opt-in (`VICTORY_RECOMP_READBACK=0` by default, 2026-12-06):** in-game visual inspection caught `VICTORY_RECOMP_READBACK=2` reproducing the `#4028` `UNIFIED_ALIAS` face/hair-pulled-to-a-point artifact (skipping readbacks on Heap 0/2 skinning/face-morph buffers aliased across overlapping `Shadow` windows). Kept opt-in only for research.
 
 ## Study of `VIctory-SandBar` (credit: `SandBar-developer/VIctory-SandBar`, 2026-12-06)
 
