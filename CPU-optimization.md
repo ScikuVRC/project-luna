@@ -37,10 +37,20 @@ In a native x86-64 console translation layer, the title's own game code runs dir
 - **Impact:** **`+1.1 fps`** on top of `LATE_WAIT_LISTS=512` (`23.5 → 24.6 fps`, `9.0 s` at ≥30 fps, peak `29.8 fps`, longest frame spike cut from **`191.7 → 134.9 ms`**).
 - **Why:** Batches write-watch journal reads across refresh flushes instead of taking repeated per-refresh kernel transitions.
 
-### 2.5 `VICTORY_TEXTURE_WRITTEN_SINCE=1` (Eliminating Texture Pop-In & BLAKE3 Churn)
-- **Source:** Ported from `VIctory-SandBar` (`4a2dd530`) across `descriptor/host.rs`, `texture.rs`, `resource.rs`, `draw.rs`, and `autotune.rs`.
-- **Why it matters:** Profiling driving runs showed `texture::unchanged()` burning **`718 ms / 5 s`** (`38%` of the entire texture pass) performing full-texture CPU reads + BLAKE3 re-hashing on `24,329` already-unchanged textures (`46%` of checked slots) plus 5× timer-based `RECHECK_FRAMES` scans.
-- **How it works:** Stamps 64 KiB block write notices (`record_ranges`) whenever watched memory is actually written. `texture::unchanged()` checks the stamp instead of reading and hashing the texture bytes, and disables timer `RECHECK_FRAMES` rechecks. Upstream measured **2× faster texture uploads**, oldest due slot dropping from **`6,983 → 22–31 frames`**, and **`77%` of checks answered without reading a single texture byte**.
+### 2.5 Texture Queue Priority Fix (`again_unloaded → fresh → rechecks`, `descriptor/host.rs`)
+- **Root cause found:** `Due::ordered_with()` tried to prioritize visible textures via `sampled_lately()`, which only works when `VICTORY_SAMPLED_MARKS=1`. With `VICTORY_SAMPLED_MARKS=0` (required for hardware early-Z / `-4.1 ms` GPU), the `hot` queue was always empty, causing `17,553` old unchanged `RECHECK_FRAMES` rechecks to drain **ahead** of `6,092–12,450` brand-new waiting textures (playdough pop-in).
+- **Fix (`Due::ordered_with_priority`):** When `VICTORY_SAMPLED_MARKS=0`, serve **`again_unloaded` (`FLAG_SOON`/`FLAG_MAPPED`) → `fresh` (brand-new textures) → `rechecks` (old speculative rechecks)**.
+- **Measured impact (Experimental build, full `LOD=1`, HW RT ON, combined with `VICTORY_INDIRECT_MERGE=1`):**
+  - **Series X 1440p `LOD=1`:** `27.64 → 29.62 fps` avg (`31.0` peak, `0` >50 ms), CPU prep `24.31 → 22.20 ms`, VRAM **`13.85 → 12.44 GB` (`-1.42 GB`)**, Shared **`3,035 → 2,459 MB`**, Committed **`29.27 → 27.40 GB` (`-1.87 GB`)**.
+  - **Series S + HW RT `LOD=1`:** `32.0 → 36.0 fps` median (`37` peak, `0` >50 ms), CPU prep **`22.3 → 17.6 ms` (`-4.8 ms`)**, VRAM **`11.42 → 9.57 GB` (`-1.85 GB`)**, Committed **`23.60 → 21.99 GB` (`-1.61 GB`)**.
+- *(Note: `VICTORY_TEXTURE_WRITTEN_SINCE=1` was tested and reverted because disabling `heap_recheck()` left high-res mips streamed into already-mapped memory stuck as playdough — see [what-not-to-do.md](what-not-to-do.md).)*
+
+### 2.6 Multi-Thread Lock & Counter Wins (Experimental Build)
+- **Out-of-lock placed texture creation (`resource.rs`, `VIctory-xmem` PR #355):** Moves `create_at_address` outside `PLACED_TEXTURES.lock()` behind a dedicated `MAKING` mutex so list threads looking up textures never stall behind creation.
+- **128-byte cache-line-padded descriptor lock stripes (`descriptor/host.rs`, `VIctory-xmem` PR #572):** `#[repr(align(128))] struct PaddedMadeLock(Mutex<()>)` eliminates false sharing across the 512 descriptor lock stripes on large heaps.
+- **`diagnostics`-gated `NAMED_WHOLE` counters (`descriptor.rs`, `VIctory-xmem` PR #505):** Removes two global atomic cache-line bounces on every constant/placed descriptor write in release builds.
+- **Thread-local `CountBatch` draw/dispatch batching (`list.rs` + `list/thin.rs`, `VIctory-xmem` PR #511):** Batches ~10,000+ per-frame `DRAWS`/`DISPATCHES` atomic updates across thin-list chunks.
+- **`VICTORY_INDIRECT_MERGE=1` + `VICTORY_CARD_WINDOWS_IDLE_MS=5000` + `VICTORY_RECOMP_READBACK=3`:** Merges adjacent compatible indirect executions, retires idle 4 MiB card-copy windows 3× faster, and runs lifecycle-only Heap 0/2 `MEM_RESET` with zero readback skipping.
 
 ### 2.6 4× Faster Unmapped-Texture VRAM Sweep (`resource.rs`)
 - **Change:** Raised `PART` from `8,192 → 32,768` so the full ~108K texture table is swept every **~3 s** instead of ~13 s, while keeping the safe `6 s` `STREAMED_OUT_IDLE_MS` grace window intact.
@@ -59,7 +69,7 @@ In a native x86-64 console translation layer, the title's own game code runs dir
 | `VICTORY_THIN_THREADS=5`, `VICTORY_WIDE_THREADS=2`, `VICTORY_UNDER_THREADS=8` | Balanced recording/copy concurrency on 8c/16t Ryzen 7 5800X3D |
 | `VICTORY_WC_BAR=1` | Write-combined uploads (`~+1 fps`) |
 | `VICTORY_PROCESS_MEMORY=0` | Disables whole-process memory walk every 5 s (removes `100+ ms` hitches) |
-| `VICTORY_TEXTURE_SOFT_MB=5000` | Keeps more resident textures on 16 GB cards without lengthening in-frame texture passes |
+| `VICTORY_TEXTURE_SOFT_MB=3000` | Safe resident texture cap on 16 GB cards (`5000` overflowed Shared RAM to `7.21 GB` and caused `0x887A0007`) |
 | `VICTORY_LOD_SCALE=0.5` (default on 32 GB PCs) | Keeps HW RT BLAS (`429 MB` vs `1,399 MB`) and buffer refreshes inside 32 GB RAM without SSD paging (`0.75` / `1.0` selectable in `F1` menu) |
 
 ### 2.8 Compiler & Cache Optimizations

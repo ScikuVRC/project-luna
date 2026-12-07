@@ -15,7 +15,9 @@ For CPU, memory, and streaming work see [CPU-optimization.md](CPU-optimization.m
 | + `VICTORY_SAMPLED_MARKS=0` + DXIL `187`/`188` | `22.1–22.5 fps` | `43.7–45.3 ms` | **`32.6 ms`** | Restored hardware early-Z / ZCULL (`-4.1 ms`) |
 | + `LATE_WAIT_LISTS=512` + `NEW_BATCH=1` | `24.6 fps` | `41.8 ms` | `~33 ms` | Eliminated `8.1 ms` `256 lists in the air` drain settles |
 | + `MEM_RESET` + `VICTORY_HWRT_FAST_TRACE` (6.5 min drive) | `26.0 / 25.2 fps` | `39.8 ms` | `95–99%` | Static BLAS `PREFER_FAST_TRACE` + 0 paging |
-| + `VICTORY_CARD_METER=0` + Group B DXIL opts (spawn A/B) | **`29.75 / 31.10 fps`** | **`32.2 ms`** | **`33.1 ms`** | Removed ~484 timestamp queries/frame (`+1.40 fps`, `31.90` peak) |
+| + `VICTORY_CARD_METER=0` + Group B DXIL opts (`LOD=0.5` spawn A/B) | `29.75 / 31.10 fps` | `32.2 ms` | `33.1 ms` | Removed ~484 timestamp queries/frame (`+1.40 fps`, `31.90` peak) |
+| **Experimental Build (`LOD=1` Series X 1440p + HW RT, 2026-12-07)** | **`29.62 / 29.5 fps`** | **`31.8–33.9 ms`** | **`12.44 GB` VRAM (`2.46 GB` free)** | `again_unloaded → fresh → rechecks` + `INDIRECT_MERGE=1` (`31.0` peak, `0` >50 ms) |
+| **Experimental Build (`LOD=1` Series S + HW RT, 2026-12-07)** | **`35.5 / 36.0 fps`** | **`27.8–28.9 ms`** | **`9.57 GB` VRAM (`5.64 GB` free)** | Full `14/14` HW RT shaders lifted, `0` >50 ms, `17.6 ms` prep, `22.0 GB` RAM |
 
 ---
 

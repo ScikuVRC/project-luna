@@ -2,10 +2,23 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-06, `v2026.12.06.09`):** on the heavier save (Native 1440p, NO DLSS, NO FrameGen):
-- **Series X 1440p Native + HW RT ON (Fat-LTO `znver3` + fresh Live PGO):** **22.0 fps avg** (`1,383 frames` / `63 s`, **45.5 ms median**, **55.7 ms p95 typical**, **81.7 ms p95 worst 10%**, `preparing 17.8 ms`, `submit 19.3 ms`, `translate_cpu 149.6 ms`, `gpu_idle 1.4 ms`, `draws_avg 5,853.2`, `0 crashes`) — **+2.6 fps (+13.4%)**, **-5.4 ms median**, **-13.4 ms p95 typical (-19.4%)**, **-7.5 ms preparing (-29.6%)**, **-7.6 ms submit (-28.3%)** vs. prior baseline (`19.4 fps` / `50.9 ms` med / `69.1 ms` p95).
-- **New in-game Shader & Pipeline Compilation Bar (`CompileBar`):** bottom-center live progress bars for both shader translation and host pipeline compilation with completed/queued counts, throughput (`/s`), and wave-local ETA (`~XXs` / `~Xm XXs`). Auto-hides 2.5 s after completion with zero idle GPU/CPU cost (`VICTORY_COMPILE_BAR=0` disables).
-- **`luna.exe`** (`5D2FC580EF26B1D8`, Fat-LTO `znver3` + Live PGO). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+**Status (2026-12-07, `v2026.12.07-experimental` — EXPERIMENTAL BUILD):** True 100% Native, Full `LOD=1`, HW RT ON, No DLSS, No FrameGen, 100% authentic native shaders untouched (RTX 5080 + Ryzen 7 5800X3D):
+- **Series X 1440p Native + HW RT ON (Fat-LTO `znver3` + User-PGO, `AAD8E453437728B0`):** **29.62 fps avg / 29.5 fps med / 31.0 fps peak** (min floor `28.7 fps`, last 5 s median **31.8–33.9 ms**, p95 **35.8–38.7 ms**, p99 **36.7–41.3 ms**, **`0` >50 ms, `0` >100 ms**, `preparing 22.20 ms`, VRAM **12,435 / 14,895 MB** with `2.46 GB` free, Shared `2,459 MB`, Committed `27,403 MB`, `0` errors).
+- **Series S Native + HW RT ON (`AAD8E453437728B0`):** **35.5 fps avg / 36.0 fps med / 37 fps peak** (last 6 s median **27.8–28.9 ms**, p95 **32.4–37.3 ms**, p99 **33.7–44.4 ms**, **`0` >50 ms, `0` >100 ms**, `preparing 17.6 ms`, VRAM **9.57 / 15.21 GB** with `5.64 GB` free, Shared `1,834 MB`, Committed `21.99 GB`, `14/14` HW RT shaders lifted, `0` errors).
+- **`luna.exe`** (`AAD8E453437728B0`, **Experimental**, Fat-LTO `znver3` + User-PGO). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-07: `v2026.12.07-experimental` — Experimental Build: `Due::ordered_with_priority` Fix, `VICTORY_RECOMP_READBACK=3`, `VICTORY_INDIRECT_MERGE=1`, `VIctory-xmem` Lock/CPU Wins
+
+1. **Texture Streaming Priority Fix (`Due::ordered_with_priority`, `descriptor/host.rs`):**
+   - With `VICTORY_SAMPLED_MARKS=0`, `sampled_lately()` always returned `false`, leaving `hot` empty and letting `17,553` old `RECHECK_FRAMES` rechecks starve `6,092–12,450` newly waiting textures in `fresh`.
+   - Reordered `Due::ordered_with_priority` to drain **`again_unloaded → fresh → rechecks`** when `VICTORY_SAMPLED_MARKS=0`, delivering **+2.0 fps** on Series X 1440p `LOD=1` (`27.64 → 29.62 avg`, min floor `22.8 → 28.7 fps`), **+3.5 fps** on Series S + HW RT (`32.0–32.8 → 35.5 avg / 36.0 med / 37 peak`), and **`-1.42 to -1.85 GB` VRAM** (`85/85` `descriptor::host` unit tests pass).
+2. **`VICTORY_RECOMP_READBACK=3` (Lifecycle-Only, Zero Readback Skipping) + `VICTORY_CARD_WINDOWS_IDLE_MS=5000`:**
+   - Added mode `3` (`mem_hook.rs`, `recomp_mem.rs`, `resource.rs`, `autotune.rs`, `play.rs`) which retains `mem_reset` lifecycle reclamation (`43 MB` at spawn) while skipping **`0`** GPU writes and **`0`** texture readbacks (eliminating the `#4028` `UNIFIED_ALIAS` face/hair corruption seen in mode `2`; `5/5` `recomp_mem` unit tests pass).
+3. **`VIctory-xmem` Clean-Room CPU/Lock Ports & `VICTORY_INDIRECT_MERGE=1` (0 Shader/Cache Changes):**
+   - Out-of-lock placed texture creation (`resource.rs`, PR `#355`), 128-byte cache-line-padded `PaddedMadeLock` descriptor stripes (`descriptor/host.rs`, PR `#572`), `diagnostics`-gated `NAMED_WHOLE` counters (`descriptor.rs`, PR `#505`), thread-local `CountBatch` draw/dispatch batching (`list.rs` + `list/thin.rs`, PR `#511`), and `VICTORY_INDIRECT_MERGE=1` enabled by default (`autotune.rs`).
+4. **Regressions Found & Documented (`what-not-to-do.md`):**
+   - `VICTORY_TEXTURE_WRITTEN_SINCE=1` (on non-`homes` trees): disables `heap_recheck()`, leaving streamed high-res mips stuck as blurry playdough — reverted to `0`.
+   - `VICTORY_TEXTURE_SOFT_MB=5000`: leaked Shared RAM at `+115 MB/s` up to `7,214 MB` (`34,550 MB` committed) and crashed with `0x887A0007 DXGI_ERROR_DEVICE_RESET` — kept at safe `3000 MB` default.
 
 ## 2026-12-06: `v2026.12.06.09` — Clean-Room CPU/GPU Layers 1–7, DXR GPU Layer, In-Game Shader & Pipeline Progress Bars & Fresh Fat-LTO PGO
 
