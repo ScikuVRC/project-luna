@@ -12,7 +12,7 @@ Project Luna is a personal learning project about performance: how a translation
 - **No piracy.** Under no circumstances do we accept piracy. Nothing here helps anyone obtain, share or run a game they do not own, and requests of that kind will be ignored.
 - **No game files.** This repository holds no game files of any kind: no game executables, no assets, no shader dumps, no saves, no screenshots. It holds notes, measurements, scripts and source patches only.
 - **Builds.** Our own builds of the translation layer (not the game) are on the [Releases](https://github.com/ScikuVRC/project-luna/releases) page, with their complete corresponding source (GPL-3.0).
-- **Current build status: Experimental (`v2026.12.07-experimental`).** The latest build carries newly landed CPU/queue/lifecycle optimizations (`again_unloaded → fresh → rechecks`, `VICTORY_INDIRECT_MERGE=1`, `VICTORY_ASYNC_DEPTH_PSO=1`, `PaddedMadeLock`, out-of-lock `texture_at`, `CountBatch`, `VICTORY_RECOMP_READBACK=3` lifecycle-only) plus the new **Lunar Midnight Glass F3 Telemetry & Tabbed F1 Settings UI**, with 100% authentic native shaders. Keep a known-good stable fallback binary when testing.
+- **Current build status: Experimental (`v2026.12.07-experimental`).** The latest Fat-LTO `znver3` + User-PGO build carries newly landed CPU/queue/lifecycle optimizations (`again_unloaded → fresh → rechecks`, `VICTORY_INDIRECT_MERGE=1`, `VICTORY_ASYNC_DEPTH_PSO=1`, `PaddedMadeLock`, out-of-lock `texture_at`, `CountBatch`, `VICTORY_RECOMP_READBACK=3` lifecycle-only), full ~95k pipeline preload by default, and the new **Lunar Midnight Glass F3 Telemetry & Tabbed F1 Settings UI**, with 100% authentic native shaders. Keep a known-good stable fallback binary when testing.
 
 ## Using it
 
