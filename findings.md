@@ -9,7 +9,7 @@ The short version of [progress.md](progress.md). Numbers are from the test machi
 
 ## Where things stand (2026-12-07 — Experimental Build)
 
-> **Build label: `Experimental`** — The latest Fat-LTO + User-PGO (`znver3`) build includes newly landed CPU/queue/lifecycle changes (`again_unloaded → fresh → rechecks`, `VICTORY_INDIRECT_MERGE=1`, `PaddedMadeLock`, out-of-lock `texture_at`, `CountBatch`, `VICTORY_RECOMP_READBACK=3` lifecycle-only, `VICTORY_CARD_WINDOWS_IDLE_MS=5000`) while keeping **100% authentic native Xbox shaders** (no HLSL replacements, no DLSS, no FG).
+> **Build label: `Experimental`** — The latest Fat-LTO (`znver3`) Experimental build includes newly landed CPU/queue/lifecycle changes (`again_unloaded → fresh → rechecks`, `VICTORY_INDIRECT_MERGE=1`, `VICTORY_ASYNC_DEPTH_PSO=1`, `PaddedMadeLock`, out-of-lock `texture_at`, `CountBatch`, `VICTORY_RECOMP_READBACK=3` lifecycle-only, `VICTORY_CARD_WINDOWS_IDLE_MS=5000`) plus the new **Lunar Midnight Glass F3 Telemetry HUD & 5-Tab F1 Settings Menu**, while keeping **100% authentic native Xbox shaders** (no HLSL replacements, no DLSS, no FG).
 
 | Profile | fps | Median | Min / Peak | Submit / Prep | VRAM / RAM |
 | --- | --- | --- | --- | --- | --- |
