@@ -81,6 +81,28 @@ Each of these was built or switched on and measured against the same baseline. N
 - **Marking `waveGetLaneIndex` as `Effect::Pure` in DXIL `opt.rs` (2026-12-06):** `+1.3 ms` regression (`20.3 fps / 49.7 ms`) from Blackwell VGPR live-range pressure. Reverted.
 - **Hoisting `RayQuery::Committed*` reads (`hoist_ray_query_committed_reads`, 2026-12-06):** `+6–11 ms` regression (`18.2–21.1 fps`) by stretching committed scalar live ranges across downstream branches on Blackwell. Reverted (`coalesce_ray_queries` alone kept).
 - **Pre-compiling 50,000+ pipelines offline:** eliminates first-visit stutter only — does not increase steady-state FPS once active scene pipelines (~1,700) are cached.
+- **`VICTORY_SHADER_OPT=511` (`WIDE` 4-dword load coalescing on RTX 5080, 2026-12-06):** severe Blackwell regression (`39.2 ms → 63.7–75.5 ms` GPU; `#1 f22a76fcb967ee59` `3.7 → 9.7–11.6 ms`) from 4-aligned VGPR tuple pressure and wasted loads on conditional fields. Keep default `447`.
+- **Deleting dead `dx.op.allocateRayQuery` calls after coalescing (2026-12-06):** unexpectedly regressed all 4 top RT shaders by 2×–5× on Blackwell (`39.2 → 49.7 ms` GPU) while non-RT shaders stayed identical. Reverted.
+- **1-to-1 mechanical DXIL→HLSL lift compiled with `dxc -O3` (2026-12-06):** `dxc` rotated/duplicated every `RayQuery::Proceed()` loop (`5 → 10` calls), regressing `#1 f22a76fcb967ee59` (`3.7 → 6.4 ms`). Algorithmic `RAY_FLAG_FORCE_OPAQUE` (`528 → 529`) on indirect GI rays cut `#1` by `-3.41 ms` (`-33%`), proving HLSL gains require algorithmic simplification rather than mechanical recompilation.
+- **`VICTORY_HEAP_HOOKS=1` (2026-12-06):** caused `0x887A0007` (DXGI device removed / TDR) during loading at 37 s. Kept off.
+
+## RAGE Heap 0/2 Readback Classification (`VICTORY_RECOMP_READBACK=2`, 2026-12-06)
+
+- Enabling `VICTORY_RECOMP_READBACK=2` (`mem_hook.rs` + `recomp_mem.rs`, hooking `AllocResourceMemoryFromHeap0or2` and `FreeResourceMemoryFromHeap0or2`) + wiring `recomp_mem` GPU-only subrange refresh-skip into `shadow.rs` / `watch.rs` ran with **0 crashes** on Series X 1440p HW RT and delivered:
+  - **GPU compare passes:** `343` → **`105`/frame** (`-69.4%`)
+  - **GPU hash passes:** `44` → **`23`/frame** (`-47.7%`)
+  - **Copyback / relay landing:** `7.3 ms` → **`3.8–4.7 ms`** (`-48%`)
+  - **GPU→CPU readbacks skipped:** **`~900/frame` (`75–80 MB/frame`)** + **`+110` GPU-only subrange refreshes/frame**
+- Default-enabled (`VICTORY_RECOMP_READBACK=2`, opt-out with `=0`).
+
+## Study of `VIctory-SandBar` (credit: `SandBar-developer/VIctory-SandBar`, 2026-12-06)
+
+Studying [`SandBar-developer/VIctory-SandBar`](https://github.com/SandBar-developer/VIctory-SandBar) (same `VIctory-NVIDIA` upstream lineage, GPL-3.0) surfaced four concrete fixes and ideas applicable to Project Luna:
+
+1. **DXIL `RayQuery` matrix op swap (`187` vs `188`, originally found in `VIctory-NVIDIA` #214):** our `victory-shader/src/emit/shader.rs` currently swaps `COMMITTED_OBJ_TO_WORLD_3X4` (`187`, should be `188`) and `CANDIDATE_WORLD_TO_OBJ_3X4` (`188`, should be `187`) per Microsoft's DXIL spec, causing interior light flicker under HW RT.
+2. **HW RT stability & visual fixes:** snapshotting `Transform3x4` (12 floats) at record time for deferred BLAS builds (preventing garbage kilometer-wide triangles), fixing TLAS `Arc` ref-count clone breaking reuse, checking cached CPU-decoded meshlet IBs against title memory, and keeping shader-written RT inputs on the card (`rtcard.rs`).
+3. **Automatic working-set RAM pinning (`SetProcessWorkingSetSizeEx`):** dynamically pins the game's working set every 2 s up to `RAM - max(RAM/8, 4 GiB)` (`28 GiB` on 32 GB PCs) to stop Windows from paging the title out to disk.
+4. **`VICTORY_MEMORY_MODEL=optimistic`:** alternative memory model replacing write-watch polling on read-only GPU arena ranges with explicit writer notifications.
 
 ## Compared with a friend's private tree (lew, 2026-12-03)
 
@@ -100,6 +122,6 @@ lew shared a private tree (GPL-3.0) with permission. It started from an older ba
 
 ## Next
 
-1. **Clean-room HLSL overrides (`VICTORY_SHADER_OVERRIDES`) for the Top 10–25 GPU shaders** (`~6–10 ms` upside), starting with `#1 f22a76fcb967ee59` (`4.2–4.5 ms/frame`), `#2 6d7fe7745ab9c6d8` (`1.30 ms`), and `#3 7b2c3c1db2298f44` (`0.94 ms`).
-2. **Translator-wide DXIL optimizations for the `24 ms` long tail** (`~1,662` pipelines): cutting `select`/`phi` bloat, reducing VGPR live ranges on Blackwell, and tightening translated buffer/typed loads.
-3. **GPU barrier batching & dense-scene overhead:** reducing redundant UAV/resource state drains between consecutive passes and cutting per-draw cost in 9,000-draw city scenes.
+1. **Fix DXIL `187`/`188` `RayQuery` matrix swap + add automatic working-set RAM pinning** (credited to `VIctory-SandBar` / upstream `VIctory-NVIDIA` #214).
+2. **Cut Luna's VRAM (`13.5 GB + 4.0 GB` Shared PCIe spill → `< 12 GB`, 0 spill) and CPU prep (`17 ms → ~8–10 ms`)** inside our own codebase via clean-room `recomp_mem::on_free` VRAM reclamation and explicit writer/lifecycle tracking.
+3. **Zero-tradeoff DXIL & GPU barrier wins** for the 24 ms long tail (`~1,662` pipelines).
