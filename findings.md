@@ -1,18 +1,35 @@
 # Findings
 
-The short version of [progress.md](progress.md). Numbers are from the test machine (Ryzen 7 5800X3D, RTX 5080, 32 GB) on the 140 s walk route, unless a line says otherwise.
+The short version of [progress.md](progress.md). Numbers are from the test machine (Ryzen 7 5800X3D, RTX 5080, 32 GB RAM, Windows 11 Pro) on the 140 s walk route or 5–7 min driving routes, unless a line says otherwise.
 
-## Where things stand (2026-12-06)
+**Deep-dive guides:**
+- **[GPU-optimization.md](GPU-optimization.md)** — Every verified GPU, DXIL shader, HW RT, and VRAM win (and where the `33.4 ms` RTX 5080 frame actually goes).
+- **[CPU-optimization.md](CPU-optimization.md)** — Every verified CPU, memory reclamation (`8.02 GB` BCn mip `MEM_RESET`), write-watch, and texture-streaming win.
+- **[what-not-to-do.md](what-not-to-do.md)** — Every tested switch, eviction hack, and code change that regressed FPS, caused stutters, corrupted visuals, or crashed (with exact measurements so nobody repeats them).
 
-| Profile | fps | Median | Min / Max | Submit thread | GPU busy |
+## Where things stand (2026-12-07)
+
+| Profile | fps | Median | Min / Peak | Submit / Prep | GPU busy |
 | --- | --- | --- | --- | --- | --- |
 | Series S, native (heavier save, 2026-12-03) | 23.8 | 43.5 ms | — | ~34 ms | 24.4 ms |
 | **Series S, native (`Luna.exe` `v2026.12.04.06`, `PGO + x86-64-v3`)** | **29.2** | **34.2 ms** | — | — | **~26 ms** |
 | Series X 1440p, native (no HW RT, 2026-12-04) | 24.4 | 41.0 ms | 17.3 / 29.7 | 34.1 ms | 34.0 ms |
-| Series X 1440p, native **+ HW RT ON** (`v2026.12.06.09`, Fat-LTO `znver3` + PGO) | 22.0 | 45.5 ms | — | ~10–14 ms prep | 45.9 ms |
-| **Series X 1440p, native + HW RT ON (post-`v2026.12.06.09` DXIL ray-query coalescing + wave folds, non-PGO)** | **22.5–24.7** | **40.5–44.5 ms** | **14.8–18.8** (9,200-draw scenes) | **~10–14 ms prep** | **~41–45 ms** |
+| Series X 1440p, native + HW RT ON baseline (`SAMPLED_MARKS=1`, `TEX_PARK=1`, 2026-12-06) | 18.0 | 56.8 ms | — | ~20–34 ms | 41–46 ms |
+| **Series X 1440p, native + HW RT ON — 6.5 min driving (`MEM_RESET` + `HWRT_FAST_TRACE`, 2026-12-07)** | **26.0** | **39.8 ms** | **26.8–29.8 final 2 min** | **18.2–23.4 ms** | **95–99% busy** |
+| **Series X 1440p, native + HW RT ON — 4× unmapped VRAM sweep driving (2026-12-07)** | **22.7** | **45.9 ms** | **16.1 min / 45.5 peak** | **26.5 ms** | **13.35 GB VRAM** |
+| **Series X 1440p, native + HW RT ON — identical-camera spawn (`CARD_METER=0` + Group B DXIL + Fat-LTO/PGO, 2026-12-07)** | **29.75 avg / 31.10 med** | **32.2 ms** | **31.90 peak** | **~18 ms** | **33.1 ms** |
 
-- **The bottleneck has flipped to 100% GPU-bound on Series X 1440p HW RT ON:** after CPU prep & thread-scheduling wins (Layers 1–7, `VICTORY_UNDER_THREADS=8`, inline `Batch::add` caching), CPU prep sits at **~10–14 ms** while the RTX 5080 spends **~41.5–45.9 ms** executing translated shaders and barriers.
+- **Native 1440p HW RT crossed the 30 fps mark on RTX 5080 (+73% over the 18.0 fps baseline):** moving from `18.0 fps` (`56.8 ms`) to **`31.10 fps` median (`31.90 fps` peak)** on the automated identical-camera spawn benchmark and **`26.0 fps` avg (`26.8–29.8 fps` steady, `45.5 fps` peak)** during 6.5-minute open-world driving with **0 crashes, 0 visual downgrades, no DLSS, and no frame generation**.
+- **2026-12-07 verified wins (all active in current Fat-LTO + User-PGO `znver3` builds):**
+  1. **`MEM_RESET` CPU mip reclamation (`VICTORY_DISCARD_UPLOADED_MIPS`, `xmem.rs`):** marks interior 64 KiB pages of already-uploaded BCn textures with `VirtualAlloc(..., MEM_RESET, PAGE_READWRITE)` (never `DiscardVirtualMemory`, which zeroes pages immediately and crashes). Reclaimed **`8,215 MiB` (`8.02 GB`)** of duplicate CPU RAM across `15,889` textures over 6.5 min driving, leaving **`3.7 GB` FREE physical RAM** on a 32 GB PC (`18.4 GB` working set), ending SSD paging stutters, and dropping CPU prep from `49.6 ms` → **`18.2–23.4 ms`**.
+  2. **`VICTORY_HWRT_FAST_TRACE` (`hwrt.rs`):** forces `PREFER_FAST_TRACE` (clearing `PREFER_FAST_BUILD`) on static world BLASes for faster Blackwell RT traversal. Combined with `MEM_RESET`: `26.0 fps` avg / `25.2 fps` median, holding `26.8–29.8 fps` at `95–99%` GPU busy.
+  3. **`VICTORY_CARD_METER=0` by default (`autotune.rs`):** `cardmeter` was issuing ~`484` `EndQuery(TIMESTAMP)` + `242` `ResolveQueryData` calls per frame even in release builds. Turning it off by default (opt-in via `VICTORY_CARD_METER=1` when profiling) gained **`+1.40 fps` (`+4.7%`)** on identical-camera A/B (`29.70 → 31.10 fps` median, `-0.70 ms` GPU, `31.90 fps` peak).
+  4. **Group B DXIL shader optimizations ported from `VIctory-SandBar` (`opt.rs`, `lower.rs`):** pure `WaveReadLaneFirst` waterfall self-loop collapse (`789aab44` / `7bda1047`), bitcast/sign/abs peeling in `rdna::LEGACY` self-product checks (`1fbfc399`), and `bounded()` finiteness propagation through `i32` bitcasts/selects/bounded `Exp` (`082561de`).
+  5. **Zero-alloc flat-arena `nothing_new_all` (`watch.rs`, `shadow.rs`, `host.rs`):** replaced `~11,000+` per-frame `Vec<u64>` heap allocations/frees in `Shadow::new_look` on `victory-submit` with a single thread-local flat `Vec<u64>` arena.
+  6. **4× faster unmapped-texture VRAM sweep (`resource.rs`):** raised `PART` from `8,192 → 32,768` (full 108K table scanned every ~3 s instead of ~13 s while keeping the safe `6 s` grace window). Driving A/B: avg `21.1 → 22.7 fps` (`-5.4 ms`), min floor **`9.2 → 16.1 fps` (`+75%`)**, VRAM `13.62 → 13.35 GB` (`1.32 GB` headroom), Shared `4,286 → 3,880 MB`, Committed `31,237 → 30,553 MB`.
+  7. **`VICTORY_TEXTURE_WRITTEN_SINCE=1` ported from `VIctory-SandBar` `4a2dd530` (`descriptor/host.rs`, `texture.rs`, `resource.rs`, `draw.rs`, `autotune.rs`):** stamps 64 KiB block write notices (`record_ranges`) so `texture::unchanged()` skips full-texture CPU reads and BLAKE3 re-hashing (`~718 ms / 5 s` saved, `38%` of the texture pass) and turns off timer-based `RECHECK_FRAMES` scans, cutting texture pop-in lag without burning frame budget.
+  8. **Hardware-autotuned `victory warm`, compact `F3` HUD, and upgraded `F1` menu:** `warm` scales worker processes and batch size to CPU threads/RAM/VRAM (`76,642` unique pipelines cached, 0 runtime compile stalls).
+- **The bottleneck is now 95–99% GPU-bound on Series X 1440p HW RT ON:** `cardmeter` (`33.4 ms` GPU breakdown) shows almost every top pass is a translated compute shader (`3.04 ms`, `2.03 ms`, `1.84 ms`, `1.20 ms`, `0.95 ms`, `0.94 ms`, `0.84 ms`), with only 1 graphics pass (`0.91 ms`) in the top 10. See [GPU-optimization.md](GPU-optimization.md) for the full breakdown.
 - **Per-pipeline GPU breakdown (`VICTORY_CARD_METER_PIPELINES=1`, `45.9 ms` total GPU, `41.5 ms` across `1,499` bindings of `1,712` pipelines):**
   - **Top 10 shaders = `10.12 ms` (~24% of GPU time):**
     1. `[compute f22a76fcb967ee59]`: **4.2–4.5 ms** (`5,292 µs` → **`4,469 µs`** after `coalesce_ray_queries`, `-823 µs` / **`-15.5%`**; 5 `TraceRayInline` sites, `22.4 KB` DXIL, `WaveSize=32`, `barrier=0, lds=0`).
@@ -133,7 +150,7 @@ Measured on the Ryzen 7 5800X3D + RTX 5080 (16 GB) at true 100% 2560×1440 Nativ
 | + `VICTORY_LATE_WAIT_LISTS=512` (eliminates `8.1 ms` `256 lists in the air` drain settles) | **`23.5 fps`** | **`41.8 ms`** | `3,910` | **`+5.5 fps` (`-15.0 ms`, `0.0 ms` settles, peak `28.6 fps / 34.9 ms`)** |
 | + `VICTORY_NEW_BATCH=1` (batched write-journal read across refresh flushes) | **`24.6 fps`** | **`41.8 ms`** | `3,499` | **`+6.6 fps` (`+36.7%`, `9.0 s` at ≥30 fps, peak `29.8 fps / 33.5 ms`, longest spike `191.7 → 134.9 ms`, 0 crashes)** |
 
-- **`VICTORY_TEX_PARK=0` on 16 GB+ GPUs (`-7.4 ms` / `+2.2 fps`):** `VICTORY_TEX_PARK=1` was overflowing active non-RT textures into L0 system RAM over PCIe once VRAM hit 90% (~13.3 GB), throttling GDDR7 shader fetches over PCIe. Auto-tune now sets `VICTORY_TEX_PARK=0` on `16GB+-VRAM` GPUs while keeping `=1` on `<= 12 GB` cards.
+- **`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_PERCENT=96`, `VICTORY_TEX_PARK_LESS_MB=384` on 16 GB+ GPUs (revised 2026-12-07):** `VICTORY_TEX_PARK=0` gained `+2.2 fps` (`-7.4 ms`) over the old 90% default, but on 7-minute exploration runs VRAM crossed `15,248 / 14,980 MB` and hit the Windows WDDM eviction cliff (`4.6 fps`). Setting `TEX_PARK=1` with `TEX_PARK_PERCENT=96` and `TEX_PARK_LESS_MB=384` keeps normal gameplay 100% in GDDR7 while acting as a pure safety valve against the WDDM cliff. Never lower `TEX_PARK_PERCENT` below `96` on 16 GB cards (see [what-not-to-do.md](what-not-to-do.md)).
 - **`VICTORY_SAMPLED_MARKS=0` by default (`-4.1 ms` / `+1.9 fps` on top of `TEX_PARK=0`; credit: `VIctory-SandBar` `533eecf` / upstream `0185ab56`):** `VICTORY_SAMPLED_MARKS=1` injected a root UAV (`SLOT_SAMPLED`) + `waveIsFirstLane` + `atomicBinOp` into ~839 pixel shaders even when `VICTORY_SAMPLED_EVICT=0` was off, disabling hardware early-Z / ZCULL across the GBuffer/foliage/terrain long tail. Disabling it restores early-Z with identical visuals.
 - **`VIctory-SandBar` / upstream `VIctory-NVIDIA` fixes landed:**
   - Fixed DXIL `RayQuery` matrix op swap (`187` = `CANDIDATE_WORLD_TO_OBJ_3X4`, `188` = `COMMITTED_OBJ_TO_WORLD_3X4`, `VIctory-NVIDIA #214`).
@@ -153,5 +170,6 @@ Profiling the new Fat-LTO build (`SAMPLED_MARKS=0` + `TEX_PARK=0` + DXIL `187`/`
 
 ## Next
 
-1. **Attack the `19.8 ms` CPU prep / `21.0 ms` submit bottleneck** (`8,827` refreshes/frame where `7,995` copy nothing, `4.4 ms` `GetWriteWatch`, `256 lists in the air` settle cap) to eliminate `gpu_idle_ms` and unlock the GPU's `32.6 ms` (~30 fps) pace.
-2. **Trim the `6.2 ms` inter-list GPU bubble** and `~3.7 GB` shared-RAM staging footprint.
+1. **Continue DXIL shader optimization on the top compute passes** (`3.04 ms`, `2.03 ms`, `1.84 ms`, `1.20 ms` in `cardmeter`) — the RTX 5080 is now 95–99% GPU-bound, so every millisecond shaved in `victory-shader` converts directly into steady-state native 1440p HW RT FPS.
+2. **Drive down the remaining `~8,500–9,500` no-op buffer refresh checks/frame** on `victory-submit` so `LOD=1.0` stays inside 32 GB RAM and `< 20 ms` CPU prep.
+3. **Measure `VICTORY_TEXTURE_WRITTEN_SINCE=1` (`4a2dd530`) in long driving runs** to quantify the pop-in reduction and CPU texture-pass savings on RTX 5080.

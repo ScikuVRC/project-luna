@@ -28,6 +28,9 @@ You are welcome to use this work: download `luna.exe` from [Releases](https://gi
 | File | Contents |
 | --- | --- |
 | **[findings.md](findings.md)** | What has been learned, in short: where the frame time goes, what helped, what did not, and why. Start here. |
+| **[GPU-optimization.md](GPU-optimization.md)** | Verified GPU, DXIL shader, HW RT, and VRAM optimizations (18.0 → 31.1 fps native 1440p HW RT). |
+| **[CPU-optimization.md](CPU-optimization.md)** | Verified CPU, `MEM_RESET` RAM reclamation (8.02 GB), write-watch, and texture-streaming optimizations. |
+| **[what-not-to-do.md](what-not-to-do.md)** | Proven regressions, stutters, visual bugs, and crashes — with measured numbers so nobody repeats them. |
 | **[progress.md](progress.md)** | The full log: every round of work, with measurements, in order (newest first). |
 | `data/results.csv` | Every benchmark run, one line each. |
 | `patches/` | Source changes that were built and measured. `patches/experiments/` holds the ones that gave no gain, kept for the record. |
