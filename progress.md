@@ -7,6 +7,16 @@
 - **Series S Native + HW RT ON (`AAD8E453437728B0`):** **35.5 fps avg / 36.0 fps med / 37 fps peak** (last 6 s median **27.8–28.9 ms**, p95 **32.4–37.3 ms**, p99 **33.7–44.4 ms**, **`0` >50 ms, `0` >100 ms**, `preparing 17.6 ms`, VRAM **9.57 / 15.21 GB** with `5.64 GB` free, Shared `1,834 MB`, Committed `21.99 GB`, `14/14` HW RT shaders lifted, `0` errors).
 - **`luna-experimental.exe`** (`73A6D40FE95EED69`, **Experimental**, `znver3` + User-PGO — adds DXIL `CALLS=512`, lock-free `watch.rs` epoch fast-path, Lunar Midnight Glass F3 Slim Pro HUD + 3-bar CompileBar + Pre-Launch Splash, `DXCache` working-set trim, never-drop GPU culling PSOs, and Texture Flicker & Mip-Upgrade Fix). Patch: `patches/luna-2026-12-08-stability-ui-texture-fix.patch`. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
 
+## 2026-12-08: software RT builder fix, RAM floor off, NVIDIA profile script
+
+1. **Software ray tracing's structure builder ran in no session (fixed, `patches/luna-2026-12-08-rtbuilder-ramfloor-crashprint.patch`):** with `VICTORY_HW_RT` off, the builder's check built its 53 programs load-only. Programs missing from the pipeline library were skipped instead of compiled (16 of 53 on this rig), and one failed check turned the builder off for the whole run. Rays then found nothing: the indirect light was the ambient stand-in and about 350 draws or dispatches a frame were dropped, which made "software RT" look faster than hardware RT (25.0 vs 23.4 fps). The builder's programs are now marked used and compiled, and a builder that is not ready is looked at again after 30 frames. With the fix software RT traces for real and is far slower than hardware RT: **use hardware RT.**
+2. **RAM floor off by default (`VICTORY_KEEP_RAM_GB=0`, same patch, also in `settings/victory-settings.txt`):** the automatic working-set floor left Windows and the driver 2.5–3.8 GB on testers' PCs with the game holding 25–35 GB, followed by 0.3–5 fps and GPU device losses; with `=0` the losses stopped. It was no faster on the 32 GB rig. `=auto` brings the old floor back, a number sets a fixed floor.
+3. **Crash reports reach the log:** the crash reporter's and the RAM floor's console prints no longer panic when Windows refuses the write (error 1453), which had hidden the real GPU error in two testers' crash logs.
+4. **NVIDIA driver profile (`NVIDIA-Profile-Luna.cmd`, `scripts/nvidia-profile-luna.ps1`):** sets the driver's 0x001abc0f heap to 2 GB (1 GB on cards under 12 GB) for `luna.exe`, `victory.exe` and every `luna*.exe`, in a profile named "Project Luna". VRAM is read from the registry, not from the GPU's name. `-Status` shows it, `-Remove` puts back what was there. Needs an elevated prompt.
+5. **`Play-Luna.cmd`** starts `Scarlet\luna-new.exe` first, then `Scarlet\luna.exe`.
+
+Also measured, no change kept: a table-entry carry from the previous fill at the same root slot (only 44% of entries repeat), and the existing submission-split switches (`VICTORY_CUT_WAITING=1`, `VICTORY_JOIN_PARTS=4`): no gain over `JOIN_PARTS=8`.
+
 ## 2026-12-08: `v2026.12.08-experimental` — DXIL `CALLS=512`, Lock-Free Write-Watch, Lunar Midnight Glass UI Suite, `-9.85 GB` RAM Trim & Texture Flicker/Mip Fix
 
 1. **Bit-Exact DXIL `CALLS=512` Promoted into `DEFAULT` (`959`, `victory-shader/src/emit/bitcode/opt.rs`):**

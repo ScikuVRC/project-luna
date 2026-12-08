@@ -9,7 +9,8 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
   exit /b 2
 )
-set "runner=%~dp0Scarlet\luna.exe"
+set "runner=%~dp0Scarlet\luna-new.exe"
+if not exist "%runner%" set "runner=%~dp0Scarlet\luna.exe"
 if not exist "%runner%" set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
