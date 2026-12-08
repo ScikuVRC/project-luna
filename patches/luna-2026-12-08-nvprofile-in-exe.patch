@@ -1,0 +1,624 @@
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index 7e63a3d..1c54497 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -10,6 +10,8 @@ mod census;
+ mod heap_events;
+ mod inspect;
+ #[cfg(windows)]
++mod nvprofile;
++#[cfg(windows)]
+ mod play;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod replay;
+@@ -512,6 +514,19 @@ enum Command {
+         #[arg(long, default_value_t = 60)]
+         seconds: u64,
+     },
++    /// Set the NVIDIA driver's shader compiler heap to 2 GB (1 GB on cards
++    /// under 12 GB) for this program's name; needs administrator rights.
++    /// `play` does it by itself, asking Windows once (`VICTORY_NV_PROFILE=0`
++    /// to leave the driver alone).
++    #[cfg(windows)]
++    NvidiaProfile {
++        /// Only check whether it is set (exit code 1 when not).
++        #[arg(long)]
++        status: bool,
++        /// Put back what was there before (from `nvidia-profile-backup.txt`).
++        #[arg(long, conflicts_with = "status")]
++        remove: bool,
++    },
+     /// Print the highest shader model the card the game runs on runs here
+     /// (`play` asks it in a process of its own).
+     #[cfg(windows)]
+@@ -754,6 +769,8 @@ fn main() -> Result<()> {
+             Ok(())
+         }
+         #[cfg(windows)]
++        Command::NvidiaProfile { status, remove } => std::process::exit(nvprofile::command(status, remove)),
++        #[cfg(windows)]
+         Command::ShaderModel => {
+             // The card asked: the game's (`victory play` reads the last line, the model).
+             if let Some(card) = victory_hle::streamline::adapter_name() {
+diff --git a/apps/victory/src/nvprofile.rs b/apps/victory/src/nvprofile.rs
+new file mode 100644
+index 0000000..2737fe3
+--- /dev/null
++++ b/apps/victory/src/nvprofile.rs
+@@ -0,0 +1,553 @@
++//! The NVIDIA driver's shader compiler heap (setting `0x001abc0f`, driver
++//! default 512 MiB) raised to 2 GB for this program's exe name, by the
++//! program itself: no script to run first.
++//!
++//! Ported from `scripts/nvidia-profile-luna.ps1` (itself based on GIMZZY's
++//! `nvidia-profile.ps1`, GPL-3.0-or-later), which did the same through
++//! `nvapi64.dll`'s DRS calls but had to be run by hand, as administrator,
++//! and again for every new exe name: test builds such as `luna-new.exe` ran
++//! with the 512 MiB default until someone remembered (2026-12-08: only
++//! `luna-rtbuilder.exe` of eight names was missing it).
++//!
++//! `play` calls [`ensure`] before the title starts. Reading the setting needs
++//! no rights; writing it does (NVAPI -137 otherwise), so when it is missing
++//! the program starts itself once more as administrator with the hidden
++//! `nvidia-profile` command, which Windows asks the user about (one prompt,
++//! then never again while the driver keeps the profile; a driver update can
++//! drop it, and the prompt comes back). A "No" is remembered in
++//! `%LOCALAPPDATA%\victory\nvidia-profile-declined.txt` and not asked again;
++//! `luna.exe nvidia-profile` applies it later by hand. `VICTORY_NV_PROFILE=0`
++//! leaves the driver alone.
++//!
++//! The heap's size comes from the card's own memory as the driver reports it
++//! (the largest NVIDIA adapter in the display class key): 2 GB from 12 GB of
++//! VRAM up, 1 GB below. Not from the card's name. Changes are noted in
++//! `nvidia-profile-backup.txt` in the script's format, so `--remove` here and
++//! the script's `-Remove` undo either's changes.
++//!
++//! The driver reads its profile when the graphics device is made, which is
++//! after this; a value written on this start may still only count from the
++//! next one (not measured).
++
++use std::ffi::c_void;
++use std::path::PathBuf;
++
++const SETTING: u32 = 0x001a_bc0f;
++const PROFILE: &str = "Project Luna";
++const PROFILE_SIZE: usize = 4116;
++const APP_SIZE: usize = 12296;
++const SETTING_SIZE: usize = 12320;
++
++type Query = unsafe extern "C" fn(u32) -> *mut c_void;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn LoadLibraryW(name: *const u16) -> *mut c_void;
++    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
++    fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
++    fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
++    fn CloseHandle(handle: isize) -> i32;
++    fn GetLastError() -> u32;
++}
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++    fn RegGetValueW(
++        key: isize,
++        sub: *const u16,
++        value: *const u16,
++        flags: u32,
++        kind: *mut u32,
++        data: *mut c_void,
++        len: *mut u32,
++    ) -> i32;
++}
++
++#[repr(C)]
++struct ShellExecuteInfo {
++    size: u32,
++    mask: u32,
++    hwnd: isize,
++    verb: *const u16,
++    file: *const u16,
++    parameters: *const u16,
++    directory: *const u16,
++    show: i32,
++    instance: isize,
++    id_list: *mut c_void,
++    class: *const u16,
++    class_key: isize,
++    hot_key: u32,
++    icon: isize,
++    process: isize,
++}
++
++#[link(name = "shell32")]
++unsafe extern "system" {
++    fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
++}
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++/// A zeroed block of `size` bytes whose first `u32` is NVAPI's version word.
++fn block(size: usize) -> Vec<u8> {
++    let mut b = vec![0u8; size];
++    b[..4].copy_from_slice(&((size as u32) | 0x10000).to_le_bytes());
++    b
++}
++
++fn put_text(b: &mut [u8], at: usize, s: &str) {
++    for (i, unit) in s.encode_utf16().enumerate() {
++        b[at + 2 * i..at + 2 * i + 2].copy_from_slice(&unit.to_le_bytes());
++    }
++}
++
++fn name(s: &str) -> Vec<u8> {
++    let mut b = vec![0u8; 4096];
++    put_text(&mut b, 0, s);
++    b
++}
++
++fn read_u32(b: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
++}
++
++/// An open DRS session; closed on drop.
++struct Drs {
++    query: Query,
++    session: *mut c_void,
++}
++
++impl Drs {
++    /// `None` without an NVIDIA driver (no `nvapi64.dll`).
++    fn open() -> Result<Option<Drs>, String> {
++        let dll = wide("nvapi64.dll");
++        // SAFETY: a plain library load by name; the module stays loaded for the process.
++        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
++        if module.is_null() {
++            return Ok(None);
++        }
++        // SAFETY: a NUL-terminated name, a module handle that is loaded.
++        let found = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) };
++        if found.is_null() {
++            return Ok(None);
++        }
++        // SAFETY: nvapi_QueryInterface is `void *__cdecl (unsigned int)`.
++        let query: Query = unsafe { std::mem::transmute::<*const c_void, Query>(found) };
++        let mut drs = Drs { query, session: std::ptr::null_mut() };
++        // SAFETY: NvAPI_Initialize takes no arguments.
++        drs.check(unsafe { drs.f0(0x0150_E828)() }, "NvAPI_Initialize")?;
++        let mut session = std::ptr::null_mut();
++        // SAFETY: NvAPI_DRS_CreateSession writes one handle.
++        drs.check(unsafe { drs.fn_::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(0x0694_D52E)?(&mut session) }, "NvAPI_DRS_CreateSession")?;
++        drs.session = session;
++        // SAFETY: a session made just above.
++        drs.check(unsafe { drs.fn_::<unsafe extern "C" fn(*mut c_void) -> i32>(0x375D_BD6B)?(session) }, "NvAPI_DRS_LoadSettings")?;
++        Ok(Some(drs))
++    }
++
++    /// NVAPI's function `id` as the pointer type `F`.
++    ///
++    /// # Safety
++    /// `F` must be the function's real `extern "C"` signature.
++    unsafe fn fn_<F: Copy>(&self, id: u32) -> Result<F, String> {
++        // SAFETY: the query function returns a function pointer or null.
++        let p = unsafe { (self.query)(id) };
++        if p.is_null() {
++            return Err(format!("the driver lacks NVAPI function {id:#010x}"));
++        }
++        // SAFETY: the caller names the signature; `F` is a function pointer, the size of `p`.
++        Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
++    }
++
++    /// # Safety
++    /// `id` must name a function that takes no arguments.
++    unsafe fn f0(&self, id: u32) -> unsafe extern "C" fn() -> i32 {
++        // SAFETY: as the caller promises; a missing function is reported as a failure below.
++        unsafe { self.fn_::<unsafe extern "C" fn() -> i32>(id) }.unwrap_or(no_function)
++    }
++
++    fn check(&self, r: i32, what: &str) -> Result<(), String> {
++        if r == 0 {
++            Ok(())
++        } else if r == -137 {
++            Err(format!("{what} needs administrator rights (NVAPI -137)"))
++        } else {
++            Err(format!("{what} failed (NVAPI {r})"))
++        }
++    }
++
++    fn find(&self, profile: &str) -> Result<Option<*mut c_void>, String> {
++        let n = name(profile);
++        let mut h = std::ptr::null_mut();
++        // SAFETY: NvAPI_DRS_FindProfileByName(session, wide name, out handle).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32>(0x7E4A_9A0B)?(self.session, n.as_ptr(), &mut h) };
++        Ok((r == 0).then_some(h))
++    }
++
++    fn create(&self, profile: &str) -> Result<*mut c_void, String> {
++        let mut info = block(PROFILE_SIZE);
++        put_text(&mut info, 4, profile);
++        let mut h = std::ptr::null_mut();
++        // SAFETY: NvAPI_DRS_CreateProfile(session, profile info, out handle).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut u8, *mut *mut c_void) -> i32>(0xCC17_6068)?(self.session, info.as_mut_ptr(), &mut h) };
++        self.check(r, "NvAPI_DRS_CreateProfile")?;
++        Ok(h)
++    }
++
++    /// The profile the driver uses for `exe`, if any.
++    fn owner(&self, exe: &str) -> Result<Option<*mut c_void>, String> {
++        let n = name(exe);
++        let mut app = block(APP_SIZE);
++        let mut h = std::ptr::null_mut();
++        // SAFETY: NvAPI_DRS_FindApplicationByName(session, wide name, out profile, application info).
++        let r = unsafe {
++            self.fn_::<unsafe extern "C" fn(*mut c_void, *const u8, *mut *mut c_void, *mut u8) -> i32>(0xEEE5_66B2)?(self.session, n.as_ptr(), &mut h, app.as_mut_ptr())
++        };
++        Ok((r == 0).then_some(h))
++    }
++
++    fn name_of(&self, profile: *mut c_void) -> Result<String, String> {
++        let mut info = block(PROFILE_SIZE);
++        // SAFETY: NvAPI_DRS_GetProfileInfo(session, profile, profile info).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> i32>(0x61CD_6FD6)?(self.session, profile, info.as_mut_ptr()) };
++        self.check(r, "NvAPI_DRS_GetProfileInfo")?;
++        let units: Vec<u16> = info[4..4 + 2048].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
++        Ok(String::from_utf16_lossy(&units))
++    }
++
++    fn add_app(&self, profile: *mut c_void, exe: &str) -> Result<(), String> {
++        let mut app = block(APP_SIZE);
++        put_text(&mut app, 8, exe);
++        put_text(&mut app, 4104, exe);
++        // SAFETY: NvAPI_DRS_CreateApplication(session, profile, application info).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> i32>(0x4347_A9DE)?(self.session, profile, app.as_mut_ptr()) };
++        self.check(r, &format!("adding {exe}"))
++    }
++
++    fn set(&self, profile: *mut c_void, value: u32) -> Result<(), String> {
++        let mut s = block(SETTING_SIZE);
++        s[4100..4104].copy_from_slice(&SETTING.to_le_bytes());
++        s[8220..8224].copy_from_slice(&value.to_le_bytes());
++        // SAFETY: NvAPI_DRS_SetSetting(session, profile, setting).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> i32>(0x577D_D202)?(self.session, profile, s.as_mut_ptr()) };
++        self.check(r, "writing the setting")
++    }
++
++    /// The profile's own value (not one it inherits), if it has one.
++    fn own(&self, profile: *mut c_void) -> Result<Option<u32>, String> {
++        let mut s = block(SETTING_SIZE);
++        // SAFETY: NvAPI_DRS_GetSetting(session, profile, id, setting).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u8) -> i32>(0x73BF_8338)?(self.session, profile, SETTING, s.as_mut_ptr()) };
++        if r == -160 {
++            return Ok(None);
++        }
++        self.check(r, "reading the setting")?;
++        Ok((read_u32(&s, 4108) == 0).then(|| read_u32(&s, 8220)))
++    }
++
++    fn drop_setting(&self, profile: *mut c_void) -> Result<(), String> {
++        // SAFETY: NvAPI_DRS_DeleteProfileSetting(session, profile, id).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32>(0xE4A2_6362)?(self.session, profile, SETTING) };
++        self.check(r, "removing the setting")
++    }
++
++    fn delete(&self, profile: *mut c_void) -> Result<(), String> {
++        // SAFETY: NvAPI_DRS_DeleteProfile(session, profile).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>(0x1709_3206)?(self.session, profile) };
++        self.check(r, "deleting the profile")
++    }
++
++    fn save(&self) -> Result<(), String> {
++        // SAFETY: NvAPI_DRS_SaveSettings(session).
++        let r = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void) -> i32>(0xFCBC_7E14)?(self.session) };
++        self.check(r, "saving")
++    }
++}
++
++impl Drop for Drs {
++    fn drop(&mut self) {
++        if !self.session.is_null() {
++            // SAFETY: NvAPI_DRS_DestroySession(session) on the session this owns.
++            if let Ok(f) = unsafe { self.fn_::<unsafe extern "C" fn(*mut c_void) -> i32>(0xDAD9_CFF8) } {
++                // SAFETY: as above.
++                unsafe { f(self.session) };
++            }
++        }
++    }
++}
++
++extern "C" fn no_function() -> i32 {
++    -3
++}
++
++/// The largest NVIDIA adapter's memory in bytes, as the driver wrote it into
++/// the display class key; 0 when not found.
++fn vram() -> u64 {
++    const HKLM: isize = 0x8000_0002u32 as i32 as isize;
++    const RRF_RT_REG_SZ: u32 = 0x2;
++    const RRF_RT_QWORD: u32 = 0x48;
++    let mut best = 0u64;
++    for i in 0..16 {
++        let sub = wide(&format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}"));
++        let mut provider = [0u16; 128];
++        let mut len = (provider.len() * 2) as u32;
++        let value = wide("ProviderName");
++        // SAFETY: a buffer of `len` bytes for a string value.
++        let r = unsafe {
++            RegGetValueW(HKLM, sub.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), provider.as_mut_ptr().cast(), &mut len)
++        };
++        if r != 0 {
++            continue;
++        }
++        let provider = String::from_utf16_lossy(&provider[..provider.iter().position(|&u| u == 0).unwrap_or(provider.len())]);
++        if !provider.to_ascii_uppercase().contains("NVIDIA") {
++            continue;
++        }
++        let mut memory = 0u64;
++        let mut len = 8u32;
++        let value = wide("HardwareInformation.qwMemorySize");
++        // SAFETY: eight bytes for a QWORD value.
++        let r = unsafe { RegGetValueW(HKLM, sub.as_ptr(), value.as_ptr(), RRF_RT_QWORD, std::ptr::null_mut(), (&mut memory as *mut u64).cast(), &mut len) };
++        if r == 0 {
++            best = best.max(memory);
++        }
++    }
++    best
++}
++
++/// The heap size wanted: 2 GB from 12 GB of VRAM up (or unknown), 1 GB below.
++fn wanted() -> u32 {
++    let v = vram();
++    if v == 0 || v >= 12 << 30 { 0x8000_0000 } else { 0x4000_0000 }
++}
++
++fn home() -> Option<PathBuf> {
++    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("victory"))
++}
++
++fn exe_name() -> Option<String> {
++    let exe = std::env::current_exe().ok()?;
++    Some(exe.file_name()?.to_string_lossy().to_ascii_lowercase())
++}
++
++/// Whether `exe` already has the heap at `value` or more: `Some(profile name)`.
++fn is_set(drs: &Drs, exe: &str, value: u32) -> Result<Option<String>, String> {
++    let Some(owner) = drs.owner(exe)? else { return Ok(None) };
++    let in_name = drs.name_of(owner)?;
++    Ok(drs.own(owner)?.filter(|now| *now >= value).map(|_| in_name))
++}
++
++/// Writes the setting for `exe` (needs administrator rights).
++fn apply(drs: &Drs, exe: &str, value: u32) -> Result<String, String> {
++    let owner = drs.owner(exe)?;
++    let (target, target_name, made) = match owner {
++        Some(p) => (p, drs.name_of(p)?, ""),
++        None => match drs.find(PROFILE)? {
++            Some(p) => (p, PROFILE.to_owned(), ""),
++            None => (drs.create(PROFILE)?, PROFILE.to_owned(), "made"),
++        },
++    };
++    let old = drs.own(target)?;
++    if old.is_none_or(|old| old < value) {
++        note_backup(&target_name, old, made);
++        drs.set(target, value)?;
++    }
++    if owner.is_none() {
++        drs.add_app(target, exe)?;
++    }
++    drs.save()?;
++    Ok(target_name)
++}
++
++/// The first change to each profile, `name|old value or none|made`, as the script writes it.
++fn note_backup(profile: &str, old: Option<u32>, made: &str) {
++    let Some(home) = home() else { return };
++    let file = home.join("nvidia-profile-backup.txt");
++    let text = std::fs::read_to_string(&file).unwrap_or_default();
++    if text.lines().any(|l| l.split('|').next() == Some(profile)) {
++        return;
++    }
++    let was = old.map_or("none".to_owned(), |v| format!("0x{v:08x}"));
++    let _ = std::fs::create_dir_all(&home);
++    let line = format!("{profile}|{was}|{made}\r\n");
++    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
++}
++
++fn size_text(value: u32) -> &'static str {
++    if value >= 0x8000_0000 { "2 GB" } else { "1 GB" }
++}
++
++fn say(line: &str) {
++    let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
++}
++
++/// Before the title starts: the heap set for this exe name, asking Windows for
++/// administrator rights once if it is not. Never stops the start.
++pub(crate) fn ensure() {
++    if std::env::var("VICTORY_NV_PROFILE").is_ok_and(|v| v.trim() == "0") {
++        return;
++    }
++    let Some(exe) = exe_name() else { return };
++    let value = wanted();
++    let drs = match Drs::open() {
++        Ok(Some(drs)) => drs,
++        Ok(None) => return,
++        Err(e) => {
++            say(&format!("NVIDIA profile: not checked ({e})."));
++            return;
++        }
++    };
++    match is_set(&drs, &exe, value) {
++        Ok(Some(profile)) => {
++            say(&format!("NVIDIA profile: shader heap {} for {exe} ('{profile}').", size_text(value)));
++            return;
++        }
++        Ok(None) => {}
++        Err(e) => {
++            say(&format!("NVIDIA profile: not checked ({e})."));
++            return;
++        }
++    }
++    // Already administrator: written here.
++    if let Ok(profile) = apply(&drs, &exe, value) {
++        say(&format!("NVIDIA profile: shader heap set to {} for {exe} ('{profile}').", size_text(value)));
++        return;
++    }
++    drop(drs);
++    let declined = home().map(|h| h.join("nvidia-profile-declined.txt"));
++    if declined.as_ref().is_some_and(|d| d.exists()) {
++        say(&format!(
++            "NVIDIA profile: the shader heap is not set for {exe} (the administrator prompt was declined before; `{exe} nvidia-profile` sets it)."
++        ));
++        return;
++    }
++    say(&format!("NVIDIA profile: setting the shader heap to {} for {exe}; Windows asks for administrator rights once.", size_text(value)));
++    match elevate() {
++        Ok(0) => say("NVIDIA profile: set."),
++        Ok(code) => say(&format!("NVIDIA profile: not set (the administrator run ended with {code}).")),
++        Err(1223) => {
++            if let Some(d) = declined {
++                let _ = std::fs::write(d, "The administrator prompt for the NVIDIA shader heap was declined; delete this file to be asked again.\r\n");
++            }
++            say(&format!("NVIDIA profile: not set (declined; not asked again, `{exe} nvidia-profile` sets it)."));
++        }
++        Err(e) => say(&format!("NVIDIA profile: not set (Windows error {e}).")),
++    }
++}
++
++/// This program started again as administrator with `nvidia-profile`; its exit code.
++fn elevate() -> Result<u32, u32> {
++    let exe = std::env::current_exe().map_err(|_| 0u32)?;
++    let file = wide(&exe.to_string_lossy());
++    let verb = wide("runas");
++    let parameters = wide("nvidia-profile");
++    let mut info = ShellExecuteInfo {
++        size: size_of::<ShellExecuteInfo>() as u32,
++        mask: 0x40, // SEE_MASK_NOCLOSEPROCESS
++        hwnd: 0,
++        verb: verb.as_ptr(),
++        file: file.as_ptr(),
++        parameters: parameters.as_ptr(),
++        directory: std::ptr::null(),
++        show: 0, // SW_HIDE
++        instance: 0,
++        id_list: std::ptr::null_mut(),
++        class: std::ptr::null(),
++        class_key: 0,
++        hot_key: 0,
++        icon: 0,
++        process: 0,
++    };
++    // SAFETY: every pointer in `info` outlives the call.
++    if unsafe { ShellExecuteExW(&mut info) } == 0 {
++        // SAFETY: no arguments.
++        return Err(unsafe { GetLastError() });
++    }
++    if info.process == 0 {
++        return Ok(0);
++    }
++    let mut code = 1u32;
++    // SAFETY: the process handle ShellExecuteExW returned, waited on and closed once.
++    unsafe {
++        WaitForSingleObject(info.process, 60_000);
++        GetExitCodeProcess(info.process, &mut code);
++        CloseHandle(info.process);
++    }
++    Ok(code)
++}
++
++/// The `nvidia-profile` command: set (default), `--status` or `--remove`.
++/// Exit code 0 when done or already set, 1 when `--status` finds it unset, 2 on errors.
++pub(crate) fn command(status: bool, remove: bool) -> i32 {
++    let Some(exe) = exe_name() else { return 2 };
++    let value = wanted();
++    let drs = match Drs::open() {
++        Ok(Some(drs)) => drs,
++        Ok(None) => {
++            say("No NVIDIA driver: nothing to do.");
++            return 0;
++        }
++        Err(e) => {
++            say(&format!("NVIDIA profile error: {e}"));
++            return 2;
++        }
++    };
++    let done = if status {
++        is_set(&drs, &exe, value).map(|set| match set {
++            Some(profile) => {
++                say(&format!("Status: OK for {exe} (shader heap {} in '{profile}')", size_text(value)));
++                0
++            }
++            None => {
++                say(&format!("Status: NOT SET for {exe} (wants {})", size_text(value)));
++                1
++            }
++        })
++    } else if remove {
++        restore(&drs)
++    } else {
++        apply(&drs, &exe, value).map(|profile| {
++            if let Some(d) = home().map(|h| h.join("nvidia-profile-declined.txt")) {
++                let _ = std::fs::remove_file(d);
++            }
++            say(&format!("{exe}: shader heap {} in '{profile}'. Saved.", size_text(value)));
++            0
++        })
++    };
++    done.unwrap_or_else(|e| {
++        say(&format!("NVIDIA profile error: {e}"));
++        2
++    })
++}
++
++/// Undoes what the backup file records (this program's and the script's changes).
++fn restore(drs: &Drs) -> Result<i32, String> {
++    let Some(file) = home().map(|h| h.join("nvidia-profile-backup.txt")) else { return Ok(0) };
++    let Ok(text) = std::fs::read_to_string(&file) else {
++        say("No backup: nothing to restore.");
++        return Ok(0);
++    };
++    for line in text.lines().map(|l| l.trim_start_matches('\u{feff}').trim()).filter(|l| !l.is_empty()) {
++        let mut parts = line.split('|');
++        let (profile, old, made) = (parts.next().unwrap_or(""), parts.next().unwrap_or("none"), parts.next().unwrap_or(""));
++        let Some(p) = drs.find(profile)? else {
++            say(&format!("Profile '{profile}' not found; skipped."));
++            continue;
++        };
++        if made == "made" {
++            drs.delete(p)?;
++        } else if old != "none" {
++            let v = u32::from_str_radix(old.trim_start_matches("0x"), 16).map_err(|_| format!("bad backup value {old}"))?;
++            drs.set(p, v)?;
++        } else if drs.own(p)?.is_some() {
++            drs.drop_setting(p)?;
++        }
++    }
++    drs.save()?;
++    let _ = std::fs::remove_file(&file);
++    say("Restored the previous NVIDIA driver settings. Restart the game.");
++    Ok(0)
++}
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index a15a679..318872b 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -53,6 +53,9 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
+ /// The settings the title is started with (`scripts\play-nvidia.ps1` has
+ /// the same, with what each is for).
+ const SETTINGS: &[(&str, &str)] = &[
++    // No working-set floor (`keep_ram`): `auto` lost the GPU device on
++    // testers' PCs; named here so the log shows it.
++    ("VICTORY_KEEP_RAM_GB", "0"),
+     // Submission and copy machinery
+     // The title's 185 MiB 32-bit graphics reservation (same size on Series X
+     // and Series S): 38 MiB descriptor/constant lead and 100 MiB CPU-read back
+@@ -1588,6 +1591,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+         }
+     }
+     keep_ram();
++    // The NVIDIA driver's shader heap for this exe name, asked for once (`nvprofile`).
++    crate::nvprofile::ensure();
+     Ok(Ready { exe, series_s, warmup_mark, preload_mark })
+ }
+ 
