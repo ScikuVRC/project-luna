@@ -7,9 +7,9 @@ The short version of [progress.md](progress.md). Numbers are from the test machi
 - **[CPU-optimization.md](CPU-optimization.md)** — Every verified CPU, memory reclamation (`8.02 GB` BCn mip `MEM_RESET`), write-watch, and texture-streaming win.
 - **[what-not-to-do.md](what-not-to-do.md)** — Every tested switch, eviction hack, and code change that regressed FPS, caused stutters, corrupted visuals, or crashed (with exact measurements so nobody repeats them).
 
-## Where things stand (2026-12-07 — Experimental Build)
+## Where things stand (2026-12-08 — Experimental Build `73A6D40FE95EED69`)
 
-> **Build label: `Experimental`** — The latest Fat-LTO `znver3` + User-PGO Experimental build includes newly landed CPU/queue/lifecycle changes (`again_unloaded → fresh → rechecks`, `VICTORY_INDIRECT_MERGE=1`, `VICTORY_ASYNC_DEPTH_PSO=1`, `PaddedMadeLock`, out-of-lock `texture_at`, `CountBatch`, `VICTORY_RECOMP_READBACK=3` lifecycle-only, `VICTORY_CARD_WINDOWS_IDLE_MS=5000`), full ~95k pipeline preload by default, and the new **Lunar Midnight Glass F3 Telemetry HUD & 5-Tab F1 Settings Menu**, while keeping **100% authentic native Xbox shaders** (no HLSL replacements, no DLSS, no FG).
+> **Build label: `Experimental`** — The latest `znver3` + User-PGO Experimental build (`73A6D40FE95EED69`) adds bit-exact DXIL `CALLS=512`, lock-free `watch.rs` epoch fast-paths, the **Lunar Midnight Glass UI Suite** (Slim Pro F3 HUD, 3-bar CompileBar, Pre-Launch Splash), **Zero-Visual-Loss Memory & Stability Pack** (`DXCache` trim `-9.85 GB` committed RAM / `-3.69 GB` Shared RAM, `<3 GB` free-RAM trim, never-drop GPU culling PSOs), and the **Texture Flicker & Mip-Upgrade Fix** (`REMAP_LIMIT=262144`, unmapped-head tail preservation, 8-frame partial-mip re-check, `VICTORY_SLOT_EVICT=0`), while keeping **100% authentic native Xbox shaders**.
 
 | Profile | fps | Median | Min / Peak | Submit / Prep | VRAM / RAM |
 | --- | --- | --- | --- | --- | --- |

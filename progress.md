@@ -2,10 +2,26 @@
 
 # Project Luna: 30 fps without frame generation
 
-**Status (2026-12-07, `v2026.12.07-experimental` — EXPERIMENTAL BUILD):** True 100% Native, Full `LOD=1`, HW RT ON, No DLSS, No FrameGen, 100% authentic native shaders untouched (RTX 5080 + Ryzen 7 5800X3D):
+**Status (2026-12-08, `v2026.12.08-experimental` — EXPERIMENTAL BUILD):** True 100% Native, Full `LOD=1`, HW RT ON, No DLSS, No FrameGen, 100% authentic native shaders untouched (RTX 5080 + Ryzen 7 5800X3D):
 - **Series X 1440p Native + HW RT ON (Fat-LTO `znver3` + User-PGO, `AAD8E453437728B0`):** **29.62 fps avg / 29.5 fps med / 31.0 fps peak** (min floor `28.7 fps`, last 5 s median **31.8–33.9 ms**, p95 **35.8–38.7 ms**, p99 **36.7–41.3 ms**, **`0` >50 ms, `0` >100 ms**, `preparing 22.20 ms`, VRAM **12,435 / 14,895 MB** with `2.46 GB` free, Shared `2,459 MB`, Committed `27,403 MB`, `0` errors).
 - **Series S Native + HW RT ON (`AAD8E453437728B0`):** **35.5 fps avg / 36.0 fps med / 37 fps peak** (last 6 s median **27.8–28.9 ms**, p95 **32.4–37.3 ms**, p99 **33.7–44.4 ms**, **`0` >50 ms, `0` >100 ms**, `preparing 17.6 ms`, VRAM **9.57 / 15.21 GB** with `5.64 GB` free, Shared `1,834 MB`, Committed `21.99 GB`, `14/14` HW RT shaders lifted, `0` errors).
-- **`luna-experimental.exe`** (`7DFDC1F9799C4983`, **Experimental**, Fat-LTO `znver3` + User-PGO — includes Lunar Midnight Glass F3 Telemetry HUD, 5-tab F1 Settings Menu, `VICTORY_ASYNC_DEPTH_PSO=1`, and full ~95k pipeline preload by default). Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+- **`luna-experimental.exe`** (`73A6D40FE95EED69`, **Experimental**, `znver3` + User-PGO — adds DXIL `CALLS=512`, lock-free `watch.rs` epoch fast-path, Lunar Midnight Glass F3 Slim Pro HUD + 3-bar CompileBar + Pre-Launch Splash, `DXCache` working-set trim, never-drop GPU culling PSOs, and Texture Flicker & Mip-Upgrade Fix). Patch: `patches/luna-2026-12-08-stability-ui-texture-fix.patch`. Builds: [Releases](https://github.com/ScikuVRC/project-luna/releases). Short version: [findings.md](findings.md).
+
+## 2026-12-08: `v2026.12.08-experimental` — DXIL `CALLS=512`, Lock-Free Write-Watch, Lunar Midnight Glass UI Suite, `-9.85 GB` RAM Trim & Texture Flicker/Mip Fix
+
+1. **Bit-Exact DXIL `CALLS=512` Promoted into `DEFAULT` (`959`, `victory-shader/src/emit/bitcode/opt.rs`):**
+   - Wave-chain uniformity, `IMad`/`UMad` identities, `IMax`/`IMin`/`UMax`/`UMin` bounds & commutative CSE, `Ibfe`/`Ubfe`/`Bfi`, idempotent `FAbs`/`Saturate`, and finite `FMax`/`FMin` — verified bit-exact on RTX 5080 + WARP + `dxil.dll`.
+2. **Lock-Free Write-Watch Frame-Prep Fast Path (`watch.rs`, `host.rs`):**
+   - Replaced up to ~7,900 per-span `OWNED.read()` lock acquisitions & `BTreeMap::range()` walks under `JOURNAL.read()` in `nothing_new_all_flat` with a single lazy `OWNED.read()` + lock-free `WRITTEN_EPOCHS::all_within_slice` O(1) radix lookup; removed per-flush `ask_ahead` & timing `Vec` allocations (`refreshes` `12.8 → 9.9–10.5 ms`, `p95_ms_typical` `75.1 → 64.7 ms`).
+3. **Lunar Midnight Glass UI Suite (`panel.rs`, `luna_ui.rs`, `splash.rs`, `pipeline/library.rs`, `pipeline/make.rs`):**
+   - **Slim Lunar Pro F3 HUD (`236×192`):** `Off → Slim → Large → Off` with aligned `FPS / 1%`, `FRAME ms`, `GPU ms / % / °C`, `CPU ms`, `VRAM`, `RES • RT • UPSCALER`, and bottom frametime graph.
+   - **3-Bar In-Game `CompileBar`** (`ALL PIPELINES`, `SHADERS`, `ACTIVE PIPELINES`) + **Pre-Launch Shader & Pipeline Compiler Window** (`splash.rs`) with live ETA and `CONTINUE TO GAME (ENTER)`.
+   - **RAM-Aware Boot Preload (`VICTORY_EARLY_ALL=1`)** + translator-update cache preservation (`is_stale_pipeline_entry`).
+4. **Zero-Visual-Loss Memory & Stability Pack (`dxcache_trim.rs`, `host.rs`, `pipeline.rs`, `pipeline/make.rs`):**
+   - Paced `VirtualUnlock` working-set trim on NVIDIA `DXCache` mapped views (`VICTORY_DXCACHE_TRIM=1`, verified live: Committed RAM **`37,108 → 27,255 MB` (`-9.85 GB`)**, Shared RAM **`7,670 → 3,984 MB` (`-3.69 GB`)**), `<3 GB` free-RAM standing trim, and never-drop GPU culling / depth-pyramid pipelines (`VICTORY_CULL_FIRST=1`).
+5. **Texture Flicker & Mip-Upgrade Fix (`descriptor/host.rs`, `draw.rs`, `play.rs`):**
+   - Raised `REMAP_LIMIT` (`32,768 → 262,144`) to eliminate `13.16M` remap-history evictions; extended `same_ends()` to preserve moved/mip-upgraded texture slots when mip 0 is unmapped on one side and the non-uniform coarse mip tail matches (eliminating flat neutral-grey flashes); capped partial-mip re-check backoff to 8 frames (`most.min(8)`); set `VICTORY_SLOT_EVICT=0` default (removing 29 ms idle eviction scans).
+   - Patch: `patches/luna-2026-12-08-stability-ui-texture-fix.patch`.
 
 ## 2026-12-07: `v2026.12.07-experimental` — Experimental Build: `Due::ordered_with_priority` Fix, `VICTORY_RECOMP_READBACK=3`, `VICTORY_INDIRECT_MERGE=1`, `VIctory-xmem` Lock/CPU Wins
 
