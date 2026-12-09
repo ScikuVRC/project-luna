@@ -72,7 +72,8 @@ Same machine, same save, same spot, standing still, 180 s measured after 60 s to
 | Title memory copied per frame | 0.3 MB | 39 MB |
 
 - **The gap is memory, not shaders.** Luna keeps host copies of the title's streamed buffers and brings them up to date every frame: 39 MB copied a frame, 9.5 ms of refreshes (4,741 of 5,735 asks copied nothing), 4.0 ms asking the write watch, 3.1 ms waiting for card fetches, and 4.4 GB of host copies on the card. The other layer writes a streamed buffer to the card once, when the title makes it, and never copies it again. Luna's card overflowing into system memory is also why its GPU busy time is so much higher.
-- **Nothing in the other layer lowers image quality.** Same shaders, same resolution, same ray tracing; its lead is all in how memory reaches the card.
+- **Not quite like for like.** The other layer ran with its hand-written replacement shaders turned off (none loaded), at native 1440p. Without them it cannot translate five compute programs, the ray-traced local shadow passes (`CS_TraceShadowRays_*`), and drops their dispatches, so in this run it did not trace local shadows at all. Part of its lower GPU time is work it skipped. Its documented defaults also upscale from a lower internal resolution, which this test turned off. The CPU and memory gap (5 ms against 20 ms preparing, 0.3 MB against 39 MB copied a frame) is real either way.
+- **Its replacement shaders, as its own source describes them:** most are the translator's own output decompiled to HLSL, keeping the game's alpha-test code for ray hits that are not opaque, with each departure from the console code listed. About a dozen are restructured by hand and say they compute the same thing. Neither the source nor its documentation mentions fewer rays, forced-opaque GI rays, fewer raymarch steps or cheaper denoisers. None of that was checked pixel for pixel.
 
 ## Streamed buffers on the card: what the first try taught (2026-12-09)
 
