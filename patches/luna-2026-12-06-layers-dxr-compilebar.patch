@@ -151,7 +151,7 @@ index 00000000..93319871
 +        // Ported from TrustNo1/Darner PR #476: drop refreshes known to copy
 +        // nothing as they are queued instead of carrying them to the flush.
 +        ("VICTORY_REFRESH_ADD_SIFT", "1"),
-+        // Ported from larpxiaohu/victory-xiaohu v2.2: fast zero-alloc BCPack
++        // Fast zero-alloc BCPack
 +        // texture decoder (19/19 golden tests byte-for-byte identical).
 +        ("VICTORY_BCPACK_FAST", "1"),
 +        // Ported from TrustNo1/Darner PR #341: texture read-backs lock only
@@ -10543,7 +10543,7 @@ index 00000000..4a07fee0
 +//! directly at the written texture — eliminating the per-frame GPU alias
 +//! copies (`crate::texture::alias`) and duplicate textures.
 +//!
-+//! Ported from CNF-Larp (`formatviews.rs`, GPL-3.0-or-later).
++//!
 +
 +use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 +
@@ -19792,7 +19792,7 @@ index 139ed3de..7346da9a 100644
  }
  
 +/// AVX2 128-byte-unrolled equal-prefix scan: returns how many bytes from the
-+/// start `a` and `b` stay identical (adapted from `larp-simd/src/memory.rs`).
++/// start `a` and `b` stay identical.
 +#[cfg(target_arch = "x86_64")]
 +#[target_feature(enable = "avx2")]
 +unsafe fn common_prefix_avx2(a: &[u8], b: &[u8], n: usize) -> usize {

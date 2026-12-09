@@ -56,6 +56,34 @@ The short version of [progress.md](progress.md). Numbers are from the test machi
 - **2026-12-04 CPU breakthrough (+2.66 fps / +12.3% on Series X 1440p native):** combining per-recording `HostHeap::keep_ref` deduplication (`VICTORY_KEEP_PER_LIST=1`, cutting list-threads CPU by ~8.6–13.3 ms/frame) with title thread priority cap (`VICTORY_TITLE_PRIORITY_MAX=0`, stopping spinning `HIGHEST` job threads from preempting `victory-submit`) lifted average FPS from **21.7 → 24.4**, min FPS from **11.4–13.4 → 17.3**, and cut submit time from **39.6 → 34.1 ms**.
 - **Auto-Tune is built into `Luna.exe`:** detects CPU threads, physical RAM, and DXGI GPU VRAM at startup so 8 GB, 12 GB, and 16+ GB cards get the right defaults automatically (`VICTORY_AUTO_TUNE=0` disables it).
 
+## Head-to-head with another translation layer (2026-12-09)
+
+Same machine, same save, same spot, standing still, 180 s measured after 60 s to settle. Both on Series X settings, 1440p native, DLSS off, frame generation off, hardware ray tracing on, 60 fps cap. PresentMon from outside, `nvidia-smi` every second.
+
+| | Other layer | Luna (`v2026.12.07` build) |
+| --- | --- | --- |
+| Average fps | 38.8 | 31.3 |
+| Frame time p95 / p99 | 29.9 / 32.3 ms | 56.2 / 98.9 ms |
+| 1% low | 30.9 fps | 10.1 fps |
+| Frames over 50 ms | 0 | 468 |
+| GPU busy per frame | 16.2 ms | 27.9 ms |
+| Card memory | 8.2 GB | 14.0 GB + 4.5 GB spilled to system memory |
+| CPU preparing per frame | 5.0 ms | 20.1 ms |
+| Title memory copied per frame | 0.3 MB | 39 MB |
+
+- **The gap is memory, not shaders.** Luna keeps host copies of the title's streamed buffers and brings them up to date every frame: 39 MB copied a frame, 9.5 ms of refreshes (4,741 of 5,735 asks copied nothing), 4.0 ms asking the write watch, 3.1 ms waiting for card fetches, and 4.4 GB of host copies on the card. The other layer writes a streamed buffer to the card once, when the title makes it, and never copies it again. Luna's card overflowing into system memory is also why its GPU busy time is so much higher.
+- **Nothing in the other layer lowers image quality.** Same shaders, same resolution, same ray tracing; its lead is all in how memory reaches the card.
+
+## Streamed buffers on the card: what the first try taught (2026-12-09)
+
+A local experiment (`VICTORY_PIECES=1`, not in any release yet) rebuilt that idea on Luna's own copies. The title's buffer creation and release are hooked, and a streamed buffer's bytes go once into card memory the CPU can map (GPU upload heaps, found by capability, not by card name). Lookups answer with that piece first. About 66,000 buffers (about 800 MB) went to the card with no errors. Lessons, each found by measuring:
+
+- **Every per-buffer object costs something per frame.** Each piece was its own host copy, and Luna's once-a-frame pass over the bindless heap's ~81,000 buffer views asked every one of them for a refresh: 99,000 to 160,000 refreshes a frame that copied nothing (13.7 fps). Leaving pieces out of that pass and out of the lists' refresh queues brought it back to break-even (28.3 fps against 28.9 with pieces off, same exe).
+- **Pieces replace host copies one for one.** With pieces on, host copies on the card fell from 4,395 MB to 3,067 MB while pieces held 1,342 MB, and the texture queue went from "no room, new textures wait" to "room". The remaining 3 GB of host copies is mostly not streamed buffers.
+- **A buffer is often made before its bytes arrive.** DirectStorage fills it afterwards, through physical pages the write watch never sees. A piece copied at creation kept the old bytes, and textures flickered. Pieces must take those late writes too.
+- **The GPU writes some buffers that the title reads back.** A piece keeps a shader's write on the card only, so the title kept reading old data: blurry textures (the title never saw which sharper levels were asked for) and weak ray tracing. Buffers a shader may write (unordered access) have to stay host copies, and the layer's own CPU-side buffer copies into title memory must reach the pieces too.
+- **New builds start with a cold pipeline library.** A changed translator empties the shared host pipeline library, so the first run of any new build compiles shaders the whole time (5.1 fps). Measure only the second run, and expect the stable build to rebuild its library once afterwards.
+
 ## Where the frame time goes
 
 - **One thread decides the frame: the submitting thread.** It prepares and sends each frame's work, 80-87% busy. The other worker threads are 55-65% busy.
